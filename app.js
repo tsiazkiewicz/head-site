@@ -26,6 +26,24 @@ async function gh(path, asJson) {
   }
   return asJson ? r.json() : r.text();
 }
+// Write calls (notebook). Need a token with Contents: read and write, and Actions: read and write for the button.
+async function ghApi(url, opts) {
+  const token = getToken();
+  if (!token) throw new Error("NO_TOKEN");
+  const r = await fetch(`https://api.github.com/repos/${OWNER}/${DATA_REPO}/${url}`, Object.assign({ cache: "no-store" }, opts, {
+    headers: Object.assign({ Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }, (opts && opts.headers) || {})
+  }));
+  if (!r.ok) {
+    let detail = ""; try { detail = (await r.json()).message || ""; } catch (e) { }
+    if (r.status === 401 || r.status === 403 || (r.status === 404 && url.startsWith("actions/"))) throw new Error(`NO_WRITE|${r.status}|${detail}`);
+    throw new Error(`HTTP|${r.status}|${detail}`);
+  }
+  return r.status === 204 ? null : r.json();
+}
+const b64 = str => { const bytes = new TextEncoder().encode(str); let bin = ""; bytes.forEach(b => bin += String.fromCharCode(b)); return btoa(bin); };
+async function putFile(path, text, message) {
+  return ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, content: b64(text) }) });
+}
 async function loadRegistry() {
   const [areasTxt, listing] = await Promise.all([gh("registry/areas.json"), gh("registry/features", true)]);
   const areas = JSON.parse(areasTxt).areas.sort((a, b) => a.order - b.order);
@@ -41,6 +59,7 @@ function problem(e) {
   if (code === "NO_TOKEN") return `<div class="notice">No access token saved yet. Open <a href="#/settings">Settings</a> and paste your token.</div>`;
   if (code === "BAD_TOKEN") return `<div class="notice err">GitHub answered ${esc(a)}: ${esc(b || "no details")}.<br>The token may be expired, mistyped, or missing the Contents permission. Check it in <a href="#/settings">Settings</a>.</div>`;
   if (code === "MISSING") return `<div class="notice err">GitHub could not find ${esc(a)}${b ? " (" + esc(b) + ")" : ""}. For a private repository this also happens when the token does not include head-data. Check the token\u2019s repository access.</div>`;
+  if (code === "NO_WRITE") return `<div class="notice err">GitHub refused the change (${esc(a)}: ${esc(b || "no details")}). Saving notes needs a token with Contents: Read and write; the Process button also needs Actions: Read and write. Update it in <a href="#/settings">Settings</a>.</div>`;
   if (code === "HTTP") return `<div class="notice err">GitHub answered ${esc(a)}: ${esc(b || "no details")}.</div>`;
   return `<div class="notice err">Could not load data: ${esc(m)}</div>`;
 }
@@ -224,6 +243,9 @@ async function pageDashboard() {
   const [{ areas, feats }, statusTxt, rec, one] = await Promise.all([loadRegistry(), gh("status.json").catch(e => { if (String(e.message).startsWith("MISSING|")) return "{}"; throw e; }), loadJson("data/recurring.json", { rules: [] }), loadJson("data/events.json", { events: [] })]);
   const projects = await loadProjects();
   const rep = await loadJson("data/english-report.json", null);
+  const notebookOn = feats.some(f => f.id === "notebook" && f.status === "live");
+  const nb = notebookOn ? await loadNotes(20).catch(() => null) : null;
+  const nbWaiting = nb ? nb.notes.filter(n => (n.state || "new") === "new").length : 0;
   const repOn = feats.some(f => f.id === "english-report" && f.status === "live");
   const trackerOn = feats.some(f => f.id === "project-tracker" && f.status === "live");
   const today = todayWarsaw(), rules = rec.rules || [], events = one.events || [];
@@ -256,15 +278,110 @@ async function pageDashboard() {
       <div class="card"><div class="label">Today’s agenda</div>${agendaOn ? `<div class="label" style="margin-bottom:4px">${esc(dayLabel(today, today))}</div>${todayHtml}` : soon("Planning area.")}</div>
       <div class="card"><div class="label">Coming up (next six days)</div>${agendaOn ? weekHtml : soon("Planning area.")}</div>
       <div class="card"><div class="label">Projects</div>${trackerOn ? (projects.filter(p => p.status === "active").map(p => projectBlock(p, false)).join("") || `<p class="muted" style="margin:0">No active projects.</p>`) + `<p style="margin:10px 0 0"><a href="#/projects">All projects</a></p>` : soon("Projects area.")}</div>
+      ${notebookOn ? `<div class="card"><div class="label">Notebook</div><p style="margin:0">${nb ? `${nbWaiting} ${nbWaiting === 1 ? "note" : "notes"} waiting to be processed.` : "Notes could not be loaded."}</p><p style="margin:10px 0 0"><a href="#/notebook">Write a note</a></p></div>` : ""}
       <div class="card"><div class="label">English report</div>${repOn ? reportHtml(rep) : soon("Study area.")}</div>
     </div>`;
 }
+// ---------- notebook ----------
+const NSTATE = { new: ["Waiting", "stale"], done: ["Done", "ok"], partly: ["Partly done", "stale"], "not-handled": ["Not handled", "none"] };
+async function loadNotes(limit) {
+  let listing;
+  try { listing = await gh("data/notes", true); } catch (e) { if (String(e.message).startsWith("MISSING|")) return { all: 0, waiting: 0, notes: [] }; throw e; }
+  const files = listing.filter(f => /^\d{8}-\d{6}-[a-z0-9]+\.json$/.test(f.name)).map(f => f.name).sort().reverse();
+  const notes = await Promise.all(files.slice(0, limit).map(async n => { try { return JSON.parse(await gh("data/notes/" + n)); } catch (e) { return null; } }));
+  return { all: files.length, notes: notes.filter(Boolean) };
+}
+function warsawStamp() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { day: `${p.year}-${p.month}-${p.day}`, id: `${p.year}${p.month}${p.day}-${p.hour}${p.minute}${p.second}` };
+}
+const noteHtml = n => {
+  const [label, cls] = NSTATE[n.state || "new"] || [n.state, "none"];
+  const when = n.created ? new Date(n.created).toLocaleString("en-GB", { timeZone: "Europe/Warsaw", dateStyle: "medium", timeStyle: "short" }) : "";
+  return `<div class="row" style="align-items:flex-start"><div style="min-width:0"><div class="note-text">${esc(n.text)}</div>
+    <div class="muted" style="font-size:13px">${esc(when)}${n.input === "voice" ? " · dictated" : ""}${n.processed_by ? " · processed by " + esc(n.processed_by === "button" ? "the button" : "the nightly run") : ""}</div>
+    ${n.result ? `<div style="font-size:14px;margin-top:4px">${esc(n.result)}</div>` : ""}</div><span class="pill ${cls}">${esc(label)}</span></div>`;
+};
+let dictation = null;
+async function pageNotebook() {
+  const { all, notes } = await loadNotes(20);
+  const waiting = notes.filter(n => (n.state || "new") === "new").length;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let lang = "en-US"; try { lang = localStorage.getItem("head.dictlang") || "en-US"; } catch (e) { }
+  view.innerHTML = `<div class="label">Notebook</div><h1>Notebook</h1>
+    <p class="muted">Write or dictate anything for your agenda. Notes are processed every night, or now with the button below. Rules: config/notebook.md.</p>
+    <div class="card"><textarea id="ntext" rows="5" placeholder="e.g. Dentist on Thursday at 10. Buy a new judogi this week."></textarea>
+      <p style="margin:12px 0 0;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        <button id="nsave">Save note</button>
+        ${SR ? `<button class="sec" id="ndict">Dictate</button><select id="nlang"><option value="en-US">English</option><option value="pl-PL">Polski</option></select>` : `<span class="muted" style="font-size:14px">Voice input is not supported in this browser; use the keyboard's microphone.</span>`}
+      </p><div id="nmsg"></div></div>
+    <div class="card"><div class="head" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <div><div class="label">Process notes now</div><div class="muted" style="font-size:14px">${waiting} waiting. Runs the same task as the nightly run, in about 1–2 minutes.</div></div>
+      <button id="nrun"${waiting ? "" : " disabled"}>Process now</button></div><div id="nrunmsg"></div></div>
+    <h2>Recent notes</h2><div class="card">${notes.length ? notes.map(noteHtml).join("") : `<p class="muted" style="margin:0">No notes yet.</p>`}</div>
+    ${all > notes.length ? `<p class="muted" style="font-size:14px">Showing the latest ${notes.length} of ${all}.</p>` : ""}`;
+  const ta = document.getElementById("ntext"), msg = document.getElementById("nmsg");
+  let usedVoice = false;
+  try { ta.value = localStorage.getItem("head.draft") || ""; } catch (e) { }
+  ta.oninput = () => { try { localStorage.setItem("head.draft", ta.value); } catch (e) { } };
+  document.getElementById("nsave").onclick = async () => {
+    const text = ta.value.trim(); if (!text) return;
+    const st = warsawStamp(), id = `${st.id}-${Math.random().toString(36).slice(2, 6)}`;
+    const note = { id, created: new Date().toISOString(), day: st.day, text, input: usedVoice ? "voice" : "typed", state: "new", processed: null, result: "" };
+    msg.innerHTML = `<p class="muted">Saving…</p>`;
+    try {
+      await putFile(`data/notes/${id}.json`, JSON.stringify(note, null, 2) + "\n", `Note ${id}`);
+      try { localStorage.removeItem("head.draft"); } catch (e) { }
+      await pageNotebook();
+      document.getElementById("nmsg").innerHTML = `<div class="notice">Saved.</div>`;
+    } catch (e) { msg.innerHTML = problem(e); }
+  };
+  if (SR) {
+    const sel = document.getElementById("nlang"), btn = document.getElementById("ndict");
+    sel.value = lang;
+    sel.onchange = () => { try { localStorage.setItem("head.dictlang", sel.value); } catch (e) { } };
+    btn.onclick = () => {
+      if (dictation) { dictation.stop(); return; }
+      const rec = new SR(); rec.lang = sel.value; rec.continuous = true; rec.interimResults = false;
+      rec.onresult = ev => {
+        for (let i = ev.resultIndex; i < ev.results.length; i++) if (ev.results[i].isFinal) {
+          const t = ev.results[i][0].transcript.trim();
+          if (t) { ta.value = (ta.value.trim() ? ta.value.trim() + " " : "") + t; usedVoice = true; ta.oninput(); }
+        }
+      };
+      rec.onerror = ev => { msg.innerHTML = `<div class="notice err">Voice input stopped: ${esc(ev.error)}${ev.error === "not-allowed" ? " (allow the microphone for this site)" : ""}.</div>`; };
+      rec.onend = () => { dictation = null; btn.textContent = "Dictate"; btn.classList.add("sec"); };
+      rec.start(); dictation = rec; btn.textContent = "Stop"; btn.classList.remove("sec"); msg.innerHTML = "";
+    };
+  }
+  document.getElementById("nrun").onclick = async () => {
+    const out = document.getElementById("nrunmsg"), btn = document.getElementById("nrun");
+    btn.disabled = true; out.innerHTML = `<p class="muted">Starting…</p>`;
+    const started = Date.now();
+    try {
+      await ghApi("actions/workflows/process-notes.yml/dispatches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ref: "main" }) });
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 8000));
+        if (!location.hash.startsWith("#/notebook")) return;
+        const runs = (await ghApi("actions/workflows/process-notes.yml/runs?event=workflow_dispatch&per_page=1")).workflow_runs || [];
+        const run = runs.find(x => new Date(x.created_at).getTime() >= started - 60e3);
+        if (!run) { out.innerHTML = `<p class="muted">Queued…</p>`; continue; }
+        if (run.status !== "completed") { out.innerHTML = `<p class="muted">Running… (${Math.round((Date.now() - started) / 1000)} s)</p>`; continue; }
+        if (run.conclusion === "success") { await pageNotebook(); document.getElementById("nrunmsg").innerHTML = `<div class="notice">Done. Results are shown on each note.</div>`; }
+        else out.innerHTML = `<div class="notice err">The run ended with "${esc(run.conclusion)}". <a href="${esc(run.html_url)}" target="_blank" rel="noopener">Open it on GitHub</a>.</div>`;
+        return;
+      }
+      out.innerHTML = `<div class="notice">Still running after 5 minutes. Reload this page later.</div>`;
+    } catch (e) { out.innerHTML = problem(e); btn.disabled = false; }
+  };
+}
+
 function pageSettings() {
   const has = !!getToken();
   view.innerHTML = `<div class="label">Settings</div><h1>Access to your data</h1>
     <p class="muted">The page itself is public and holds no personal data. Your data sits in the private repository ${esc(DATA_REPO)} and is read with a token that stays in this browser only.</p>
     <div class="card"><div class="label">GitHub token</div>
-      <p class="muted">Create a fine-grained token on GitHub for the repository ${esc(DATA_REPO)} only, with the Contents permission (read is enough for now), and paste it here.</p>
+      <p class="muted">Create a fine-grained token on GitHub for the repository ${esc(DATA_REPO)} only, with the permissions Contents: Read and write and Actions: Read and write, and paste it here. Read-only access is enough for viewing; writing notes and the Process button need the write permissions.</p>
       <input type="password" id="tok" placeholder="${has ? "A token is saved. Paste a new one to replace it." : "Paste token"}" autocomplete="off">
       <p style="margin-top:14px"><button id="save">Save and test</button> <button class="sec" id="clear">Remove token</button></p>
       <div id="msg"></div></div>`;
@@ -284,10 +401,12 @@ async function route() {
   try {
     if (parts[0] === "settings") pageSettings();
     else if (parts[0] === "projects") await pageProjects();
+    else if (parts[0] === "notebook") await pageNotebook();
     else if (parts[0] === "manual" && parts[1]) await pageManualArea(parts[1], parts[2]);
     else if (parts[0] === "manual") await pageManualOverview();
     else await pageDashboard();
   } catch (e) { view.innerHTML = problem(e); }
+  if (dictation && parts[0] !== "notebook") { try { dictation.stop(); } catch (e) { } }
   if (!(parts[0] === "manual" && parts[2])) window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
