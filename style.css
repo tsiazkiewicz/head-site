@@ -126,3 +126,11 @@ table.prog { border-collapse: collapse; font-size: 14px; width: 100%; }
 table.prog th, table.prog td { padding: 6px 8px; border-top: 1px solid var(--divider); text-align: left; white-space: nowrap; }
 table.prog th { font-weight: 400; color: var(--secondary); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
 .up { color: var(--primary); font-size: 11px; } .down { color: var(--error); font-size: 11px; }
+/* classes from the timetable: choose with Go, then tick when attended */
+.chip { font-size: 13px; padding: 4px 12px; border-radius: 999px; background: transparent; color: var(--text2); border: 1px solid var(--divider); white-space: nowrap; }
+.chip.on { background: var(--primary-c); color: var(--primary); border-color: var(--primary-c); }
+.chip:disabled { opacity: 1; }
+.ev.undec .evt, .ev.undec .muted { color: var(--text2); opacity: .75; }
+.q { font-size: 12px; padding: 1px 8px; border-radius: 999px; margin-left: 4px; }
+.q.good { background: var(--primary-c); color: var(--primary); } .q.bad { background: var(--error-c); color: var(--error); } .q.neutral { display: none; }
+.bar span.bad { background: var(--error); } .bar span.neutral { background: var(--text2); }

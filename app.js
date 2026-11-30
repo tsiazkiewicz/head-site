@@ -202,15 +202,23 @@ function ruleHits(rule, ymd) {
 async function loadJson(path, fallback) {
   try { return JSON.parse(await gh(path)); } catch (e) { if (String(e.message).startsWith("MISSING|")) return fallback; throw e; }
 }
+// classes from the USOS timetable, shaped like one-off events (kind "class")
+async function loadEvents() {
+  const [one, tt] = await Promise.all([loadJson("data/events.json", { events: [] }), loadJson("data/timetable.json", { events: [] })]);
+  return [...(one.events || []), ...(tt.events || []).map(c => ({ id: c.id, date: c.date, time: c.time, title: c.title, kind: "class", note: [c.end ? "until " + c.end : "", (c.location || "").split(",")[0]].filter(Boolean).join(" · ") || null }))];
+}
+// a class counts as planned only when chosen (go) or attended (done)
+const counts = (e, marks) => e.kind !== "class" || ["go", "done"].includes(marks[e.key]);
 function eventsOn(ymd, rules, events) {
   const list = [...rules.filter(r => ruleHits(r, ymd)).map(r => Object.assign({}, r, { key: `${r.id}@${ymd}`, date: ymd })), ...events.filter(e => e.date === ymd).map(e => Object.assign({ key: e.id }, e))];
   return list.sort((a, b) => (a.time || "").localeCompare(b.time || ""));
 }
 // marks: { key: "done" } from data/agenda-marks.json; key = event id, or rule id + "@" + date for periodic items
 const evHtml = (e, marks, deletable) => {
-  const done = marks && marks[e.key] === "done";
-  const tick = marks ? `<input type="checkbox" class="tick" data-key="${esc(e.key)}"${done ? " checked" : ""} aria-label="Done">` : "";
-  return `<div class="row ev${done ? " done" : ""}"><label class="evl">${tick}<div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}<span class="evt">${esc(e.title)}</span>${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></label>${deletable ? `<button class="sec x" data-evdel="${esc(e.id)}" aria-label="Remove">×</button>` : ""}</div>`;
+  const m = marks ? marks[e.key] : null, done = m === "done", cls = e.kind === "class";
+  const tick = marks ? `<input type="checkbox" class="tick" data-key="${esc(e.key)}"${cls ? " data-class" : ""}${done ? " checked" : ""} aria-label="Done">` : "";
+  const go = cls && marks ? `<button class="chip${m === "go" || done ? " on" : ""}" data-go="${esc(e.key)}"${done ? " disabled" : ""}>${m === "go" || done ? "Going" : "Go?"}</button>` : "";
+  return `<div class="row ev${done ? " done" : ""}${cls && !m ? " undec" : ""}"><label class="evl">${tick}<div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}<span class="evt">${esc(e.title)}</span>${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></label>${go}${deletable && !cls ? `<button class="sec x" data-evdel="${esc(e.id)}" aria-label="Remove">×</button>` : ""}</div>`;
 };
 function dayLabel(ymd, today) {
   const [y, m, d] = ymd.split("-").map(Number), wd = DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
@@ -246,7 +254,7 @@ function reportHtml(r) {
     ${r.summary ? `<p style="margin:10px 0 0">${esc(r.summary)}</p>` : ""}`;
 }
 async function pageDashboard() {
-  const [{ areas, feats }, statusTxt, rec, one] = await Promise.all([loadRegistry(), gh("status.json").catch(e => { if (String(e.message).startsWith("MISSING|")) return "{}"; throw e; }), loadJson("data/recurring.json", { rules: [] }), loadJson("data/events.json", { events: [] })]);
+  const [{ areas, feats }, statusTxt, rec, one] = await Promise.all([loadRegistry(), gh("status.json").catch(e => { if (String(e.message).startsWith("MISSING|")) return "{}"; throw e; }), loadJson("data/recurring.json", { rules: [] }), loadEvents().then(events => ({ events }))]);
   const projects = await loadProjects();
   const rep = await loadJson("data/english-report.json", null);
   const notebookOn = feats.some(f => f.id === "notebook" && f.status === "live");
@@ -261,7 +269,7 @@ async function pageDashboard() {
   const weekHtml = [1, 2, 3, 4, 5, 6].map(n => addDays(today, n)).map(d => ({ d, list: eventsOn(d, rules, events) })).filter(x => x.list.length)
     .map(x => `<div class="label" style="margin-top:12px">${esc(dayLabel(x.d, today))}</div>${x.list.map(e => evHtml(e, marks)).join("")}`).join("") || `<p class="muted" style="margin:0">Nothing planned for the next six days.</p>`;
   const status = (JSON.parse(statusTxt || "{}").jobs) || {};
-  const jobs = feats.filter(f => f.kind === "nightly-job" || f.kind === "weekly-job").sort((a, b) => a.name.localeCompare(b.name));
+  const jobs = feats.filter(f => f.kind === "nightly-job" || f.kind === "weekly-job" || (f.status === "live" && status[f.id])).sort((a, b) => a.name.localeCompare(b.name));
   const now = Date.now();
   const when = iso => new Date(iso).toLocaleString("en-GB", { timeZone: "Europe/Warsaw", dateStyle: "medium", timeStyle: "short" });
   const row = f => {
@@ -429,13 +437,25 @@ const MARKS_FALLBACK = { note: "Done marks for agenda items. Key: event id, or p
 view.addEventListener("change", async ev => {
   const box = ev.target;
   if (!box.classList || !box.classList.contains("tick")) return;
-  const key = box.dataset.key, on = box.checked, row = box.closest(".ev");
+  const key = box.dataset.key, on = box.checked, row = box.closest(".ev"), cls = box.hasAttribute("data-class");
   box.disabled = true;
   try {
-    await updateJson("data/agenda-marks.json", MARKS_FALLBACK, d => { d.marks = d.marks || {}; if (on) d.marks[key] = "done"; else delete d.marks[key]; }, `Agenda: ${on ? "done" : "not done"} ${key}`);
-    if (row) row.classList.toggle("done", on);
+    await updateJson("data/agenda-marks.json", MARKS_FALLBACK, d => { d.marks = d.marks || {}; if (on) d.marks[key] = "done"; else if (cls) d.marks[key] = "go"; else delete d.marks[key]; }, `Agenda: ${on ? "done" : "not done"} ${key}`);
+    if (row) { row.classList.toggle("done", on); row.classList.remove("undec"); const c = row.querySelector(".chip"); if (c) { c.disabled = on; c.classList.add("on"); c.textContent = "Going"; } }
   } catch (e) { box.checked = !on; const n = document.createElement("div"); n.innerHTML = problem(e); row ? row.after(n.firstChild) : view.prepend(n.firstChild); }
   box.disabled = false;
+});
+
+view.addEventListener("click", async ev => {
+  const b = ev.target.closest && ev.target.closest("[data-go]");
+  if (!b || b.disabled) return;
+  const key = b.dataset.go, on = !b.classList.contains("on"), row = b.closest(".ev");
+  b.disabled = true;
+  try {
+    await updateJson("data/agenda-marks.json", MARKS_FALLBACK, d => { d.marks = d.marks || {}; if (on) d.marks[key] = "go"; else delete d.marks[key]; }, `Agenda: ${on ? "going to" : "not going to"} ${key}`);
+    b.classList.toggle("on", on); b.textContent = on ? "Going" : "Go?"; if (row) row.classList.toggle("undec", !on);
+  } catch (e) { const n = document.createElement("div"); n.innerHTML = problem(e); row ? row.after(n.firstChild) : view.prepend(n.firstChild); }
+  b.disabled = false;
 });
 
 // ---------- day log (data/daily/<date>.json) ----------
@@ -568,11 +588,11 @@ async function periodData(from, to) {
   const today = logicalToday(), dates = [];
   for (let d = from; d <= to; d = addDays(d, 1)) dates.push(d);
   const [rec, one, marksF, projects, days, supp] = await Promise.all([
-    loadJson("data/recurring.json", { rules: [] }), loadJson("data/events.json", { events: [] }), loadJson("data/agenda-marks.json", { marks: {} }),
+    loadJson("data/recurring.json", { rules: [] }), loadEvents().then(events => ({ events })), loadJson("data/agenda-marks.json", { marks: {} }),
     loadJson("data/projects.json", { projects: [] }), loadDays(from, addDays(to, 1)), loadJson("data/supplements.json", SUPP_FALLBACK)]);
   const marks = marksF.marks || {};
   const agenda = dates.map(d => ({ d, items: eventsOn(d, rec.rules || [], one.events || []) }));
-  const planned = agenda.flatMap(x => x.items), doneN = planned.filter(e => marks[e.key] === "done").length;
+  const planned = agenda.flatMap(x => x.items).filter(e => counts(e, marks)), doneN = planned.filter(e => marks[e.key] === "done").length;
   const proj = (projects.projects || []).map(p => ({ p, plan: p.plan || [], done: (p.plan || []).filter(s => s.done && s.done >= from && s.done <= to) })).filter(x => x.plan.length);
   const logged = dates.map(d => days[d]).filter(Boolean);
   const trainings = dates.flatMap(d => ((days[d] || {}).trainings || []).map(t => Object.assign({ date: d, min: span(t.start, t.end) }, t)));
@@ -601,6 +621,45 @@ function sleepHtml(w, list) {
     ${list ? w.nights.map(n => `<div class="row"><span>${esc(nightName(n.d))}</span><span class="muted">${esc(n.from || "?")} → ${esc(n.to || "?")}${n.len != null ? " · " + dur(n.len) : ""}</span></div>`).join("") : `<div class="muted" style="font-size:14px">${w.nights.length} nights logged.</div>`}`;
 }
 const suppHtml = w => w.suppUse.length ? w.suppUse.map(x => `<div class="row"><span>${esc(x.s.name)}</span><span class="muted">${x.n} of ${w.elapsed} days</span></div>`).join("") : none("No supplements on the list.");
+
+// ---------- screen time (data/screen/phone|pc/<date>.json, groups in config/screen-time.json) ----------
+async function loadScreen(from, to) {
+  const out = [];
+  for (const dev of ["phone", "pc"]) {
+    let listing = [];
+    try { listing = await gh(`data/screen/${dev}`, true); } catch (e) { if (!String(e.message).startsWith("MISSING|")) throw e; }
+    const names = listing.map(f => f.name).filter(n => /^\d{4}-\d{2}-\d{2}\.json$/.test(n) && n.slice(0, 10) >= from && n.slice(0, 10) <= to);
+    (await Promise.all(names.map(async n => { try { return JSON.parse(await gh(`data/screen/${dev}/${n}`)); } catch (e) { return null; } }))).filter(Boolean).forEach(d => out.push(Object.assign({ device: dev }, d)));
+  }
+  return out;
+}
+function screenGroup(cfg, a) {
+  if (a.group) return a.group;
+  const hay = `${a.id || ""} ${a.name || ""}`.toLowerCase();
+  const g = (cfg.groups || []).find(g => (g.apps || []).some(p => hay.includes(String(p).toLowerCase())));
+  return g ? g.id : "other";
+}
+async function screenHtml(from, to) {
+  const [days, cfg] = await Promise.all([loadScreen(from, to), loadJson("config/screen-time.json", { groups: [] })]);
+  if (!days.length) return none("No screen time yet. It comes from the Head app on the phone and ActivityWatch on the computer.");
+  const groups = [...(cfg.groups || []), { id: "other", name: "Other", quality: "neutral" }];
+  const byG = {}, byApp = {}, byDev = {};
+  days.forEach(d => {
+    byDev[d.device] = byDev[d.device] || { min: 0, days: new Set() }; byDev[d.device].days.add(d.date);
+    (d.apps || []).forEach(a => {
+      const g = screenGroup(cfg, a), m = +a.minutes || 0;
+      byG[g] = (byG[g] || 0) + m; byDev[d.device].min += m;
+      const k = `${d.device}|${a.name || a.id}`; byApp[k] = (byApp[k] || 0) + m;
+    });
+  });
+  const total = Object.values(byG).reduce((x, y) => x + y, 0) || 1;
+  const devName = { phone: "Phone", pc: "Computer" };
+  return `<div class="muted" style="font-size:14px">${Object.entries(byDev).map(([k, v]) => `${devName[k]}: ${dur(v.min)} (${dur(v.min / v.days.size)} a day)`).join(" · ")}</div>
+    ${groups.filter(g => byG[g.id]).map(g => `<div class="row" style="display:block"><div style="display:flex;justify-content:space-between;gap:12px"><span>${esc(g.name)} <span class="q ${esc(g.quality)}">${g.quality === "good" ? "good" : g.quality === "bad" ? "bad" : ""}</span></span><span class="muted">${dur(byG[g.id])}</span></div>
+      <div class="bar"><span class="${esc(g.quality)}" style="width:${Math.round(100 * byG[g.id] / total)}%"></span></div></div>`).join("")}
+    <div class="label" style="margin-top:12px">Top apps</div>
+    ${Object.entries(byApp).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, m]) => { const [dev, name] = k.split("|"); return `<div class="row"><span>${esc(name)} <span class="muted" style="font-size:13px">${devName[dev]}</span></span><span class="muted">${dur(m)}</span></div>`; }).join("")}`;
+}
 
 // ---------- weekly report (#/week) ----------
 async function weekData(monday) { return periodData(monday, addDays(monday, 6)); }
@@ -631,7 +690,7 @@ async function pageWeek(arg) {
         <div class="dots">${w.dates.map(d => { const r = (w.days[d] || {}).rating; return `<div><span class="dot${r ? " c" + r : ""}"></span><span class="muted">${esc(shortDate(d).slice(0, 2))}</span></div>`; }).join("")}</div></div>
       <div class="card"><div class="label">Supplements</div>${suppHtml(w)}</div>
       <div class="card"><div class="label">English</div>${english ? reportHtml(english) : none("No English report for this week.")}</div>
-      <div class="card"><div class="label">Screen time</div>${none("Not built yet.")}</div>`}
+      <div class="card"><div class="label">Screen time</div>${await screenHtml(monday, sunday)}</div>`}
     </div>`;
   const add = async () => {
     const title = document.getElementById("ptitle").value.trim(); if (!title) return;
@@ -707,6 +766,7 @@ async function pageMonth(arg) {
       <div class="card"><div class="label">Progress over months</div>${months.length ? `<div style="overflow-x:auto"><table class="prog"><tr><th></th>${months.map(k => `<th>${MONTHS[+k.slice(5) - 1].slice(0, 3)}</th>`).join("")}</tr>
         <tr><td>Weight</td>${months.map(k => `<td>${monthly[k].weight_kg ?? "–"}</td>`).join("")}</tr>
         ${tests.map(t => `<tr><td>${esc(t.name)}</td>${months.map((k, i) => { const r = (monthly[k].tests || {})[t.id]; return `<td>${esc(testValue(t, r).txt)}${i ? delta(t, (monthly[months[i - 1]].tests || {})[t.id], r) : ""}</td>`; }).join("")}</tr>`).join("")}</table></div>` : none("No measurements saved yet.")}</div>
+      <div class="card"><div class="label">Screen time</div>${await screenHtml(from, to)}</div>
       <div class="card"><div class="label">Earnings</div>${none("Not built yet: waits for the tutoring schedule.")}</div>
     </div>`;
   document.getElementById("msave").onclick = async () => {
@@ -731,14 +791,29 @@ function pageSettings() {
       <p class="muted">Create a fine-grained token on GitHub for the repository ${esc(DATA_REPO)} only, with the permissions Contents: Read and write and Actions: Read and write, and paste it here. Read-only access is enough for viewing; writing notes and the Process button need the write permissions.</p>
       <input type="password" id="tok" placeholder="${has ? "A token is saved. Paste a new one to replace it." : "Paste token"}" autocomplete="off">
       <p style="margin-top:14px"><button id="save">Save and test</button> <button class="sec" id="clear">Remove token</button></p>
-      <div id="msg"></div></div>`;
+      <div id="msg"></div></div>
+    ${window.HeadApp ? `<div class="card"><div class="label">Phone app</div>
+      <p class="muted">Head ${esc(HeadApp.version())}. Screen time is uploaded every 3 hours. It needs Usage access for Head (Android settings).</p>
+      <p>Usage access: <strong>${HeadApp.hasUsageAccess() ? "allowed" : "not allowed yet"}</strong></p>
+      <p style="display:flex;gap:10px;flex-wrap:wrap"><button class="sec" id="ua">Open Usage access</button><button class="sec" id="sync">Upload screen time now</button></p>
+      <p class="muted" style="font-size:14px">Last upload: ${esc(HeadApp.lastSync() || "none yet")}</p></div>`
+    : `<div class="card"><div class="label">Android app</div><p class="muted" style="margin:0">Install Head on the phone from the <a href="https://github.com/${OWNER}/${DATA_REPO}/releases/latest" target="_blank" rel="noopener">latest release</a> (sign in to GitHub). Then save the token once inside the app.</p></div>`}`;
   document.getElementById("save").onclick = async () => {
-    const v = document.getElementById("tok").value.trim(); if (v) setToken(v);
+    const v = document.getElementById("tok").value.trim(); if (v) { setToken(v); toApp(); }
     const m = document.getElementById("msg");
     try { await gh("registry/areas.json"); m.innerHTML = `<div class="notice">Works. <a href="#/">Open the dashboard</a></div>`; } catch (e) { m.innerHTML = problem(e); }
   };
   document.getElementById("clear").onclick = () => { setToken(""); pageSettings(); };
+  if (window.HeadApp) {
+    document.getElementById("ua").onclick = () => HeadApp.openUsageAccess();
+    document.getElementById("sync").onclick = () => { HeadApp.syncNow(); setTimeout(pageSettings, 8000); };
+  }
 }
+
+// In the Android app, the token is handed to the app so it can upload screen time in the background.
+function toApp() { try { if (window.HeadApp && getToken()) HeadApp.setToken(getToken()); } catch (e) { } }
+toApp();
+document.addEventListener("visibilitychange", () => { if (!document.hidden && location.hash.startsWith("#/settings") && window.HeadApp) pageSettings(); });
 
 // ---------- router ----------
 async function route() {
