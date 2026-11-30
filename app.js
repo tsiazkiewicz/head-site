@@ -203,10 +203,15 @@ async function loadJson(path, fallback) {
   try { return JSON.parse(await gh(path)); } catch (e) { if (String(e.message).startsWith("MISSING|")) return fallback; throw e; }
 }
 function eventsOn(ymd, rules, events) {
-  const list = [...rules.filter(r => ruleHits(r, ymd)), ...events.filter(e => e.date === ymd)];
+  const list = [...rules.filter(r => ruleHits(r, ymd)).map(r => Object.assign({}, r, { key: `${r.id}@${ymd}`, date: ymd })), ...events.filter(e => e.date === ymd).map(e => Object.assign({ key: e.id }, e))];
   return list.sort((a, b) => (a.time || "").localeCompare(b.time || ""));
 }
-const evHtml = e => `<div class="row"><div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}${esc(e.title)}${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></div>`;
+// marks: { key: "done" } from data/agenda-marks.json; key = event id, or rule id + "@" + date for periodic items
+const evHtml = (e, marks) => {
+  const done = marks && marks[e.key] === "done";
+  const tick = marks ? `<input type="checkbox" class="tick" data-key="${esc(e.key)}"${done ? " checked" : ""} aria-label="Done">` : "";
+  return `<div class="row ev${done ? " done" : ""}"><label class="evl">${tick}<div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}<span class="evt">${esc(e.title)}</span>${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></label></div>`;
+};
 function dayLabel(ymd, today) {
   const [y, m, d] = ymd.split("-").map(Number), wd = DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
   return `${ymd === today ? "Today" : ymd === addDays(today, 1) ? "Tomorrow" : wd}, ${wd.slice(0, 3)} ${d}.${String(m).padStart(2, "0")}`;
@@ -218,14 +223,15 @@ const PORDER = { active: 0, idea: 1, paused: 2, done: 3 };
 async function loadProjects() { return ((await loadJson("data/projects.json", { projects: [] })).projects || []).slice().sort((a, b) => (PORDER[a.status] ?? 9) - (PORDER[b.status] ?? 9)); }
 function projectBlock(p, all) {
   const steps = (p.next || []).slice(0, all ? 99 : 2);
-  return `<div class="row" style="align-items:flex-start"><div><strong>${esc(p.name)}</strong>${p.summary && all ? `<div class="muted" style="font-size:14px">${esc(p.summary)}</div>` : ""}
+  const plan = p.plan || [], dn = plan.filter(s => s.done).length;
+  return `<div class="row" style="align-items:flex-start"><div><a class="pname" href="#/projects/${esc(p.id)}"><strong>${esc(p.name)}</strong></a>${plan.length ? ` <span class="muted" style="font-size:14px">${dn}/${plan.length} steps</span>` : ""}${p.summary && all ? `<div class="muted" style="font-size:14px">${esc(p.summary)}</div>` : ""}
     ${steps.length ? `<ul style="margin:6px 0 0 18px;padding:0">${steps.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="muted" style="font-size:14px">No next step noted.</div>`}</div>
     <span class="pill ${p.status === "active" ? "ok" : "none"}">${esc(PSTATE[p.status] || p.status)}</span></div>`;
 }
 async function pageProjects() {
   const list = await loadProjects();
   view.innerHTML = `<div class="label">Projects</div><h1>Projects</h1><div class="card">${list.length ? list.map(p => projectBlock(p, true)).join("") : `<p class="muted" style="margin:0">No projects yet.</p>`}</div>
-    <p class="muted" style="font-size:14px">To add or change a project, tell Claude. Data file: data/projects.json.</p>`;
+    <p class="muted" style="font-size:14px">Open a project to see its plan and tick steps. To add a project or change its status, tell Claude. Data file: data/projects.json.</p>`;
 }
 
 function reportHtml(r) {
@@ -250,9 +256,10 @@ async function pageDashboard() {
   const trackerOn = feats.some(f => f.id === "project-tracker" && f.status === "live");
   const today = todayWarsaw(), rules = rec.rules || [], events = one.events || [];
   const agendaOn = feats.some(f => f.id === "agenda" && f.status === "live");
-  const todayHtml = eventsOn(today, rules, events).map(evHtml).join("") || `<p class="muted" style="margin:0">Nothing planned.</p>`;
+  const marks = (await loadJson("data/agenda-marks.json", { marks: {} })).marks || {};
+  const todayHtml = eventsOn(today, rules, events).map(e => evHtml(e, marks)).join("") || `<p class="muted" style="margin:0">Nothing planned.</p>`;
   const weekHtml = [1, 2, 3, 4, 5, 6].map(n => addDays(today, n)).map(d => ({ d, list: eventsOn(d, rules, events) })).filter(x => x.list.length)
-    .map(x => `<div class="label" style="margin-top:12px">${esc(dayLabel(x.d, today))}</div>${x.list.map(evHtml).join("")}`).join("") || `<p class="muted" style="margin:0">Nothing planned for the next six days.</p>`;
+    .map(x => `<div class="label" style="margin-top:12px">${esc(dayLabel(x.d, today))}</div>${x.list.map(e => evHtml(e, marks)).join("")}`).join("") || `<p class="muted" style="margin:0">Nothing planned for the next six days.</p>`;
   const status = (JSON.parse(statusTxt || "{}").jobs) || {};
   const jobs = feats.filter(f => f.kind === "nightly-job" || f.kind === "weekly-job").sort((a, b) => a.name.localeCompare(b.name));
   const now = Date.now();
@@ -272,11 +279,17 @@ async function pageDashboard() {
     return `<div class="row"><div><a href="#/manual/${esc(f.area)}/${esc(f.id)}">${esc(f.name)}</a>${extra}</div>${pill}</div>`;
   };
   const soon = n => `<p class="muted" style="margin:0">Not built yet. ${esc(n)}</p>`;
+  const dayOn = feats.some(f => f.id === "daily-log" && f.status === "live"), weekOn = feats.some(f => f.id === "weekly-report" && f.status === "live");
+  const wd = weekOn || dayOn ? await weekData(mondayOf(today)).catch(() => null) : null;
+  const td = wd && wd.days[today];
+  const dayCard = !dayOn ? "" : `<div class="card"><div class="label">Today’s log</div>${td ? `<p style="margin:0">${[td.sleep && td.sleep.wake ? "sleep" : "", td.rating ? "rating " + td.rating : "", (td.trainings || []).length ? (td.trainings || []).length + " training" : "", (td.supplements || []).length ? (td.supplements || []).length + " supplements" : ""].filter(Boolean).join(" · ") || "Started, nothing filled yet."}</p>` : `<p class="muted" style="margin:0">Nothing logged today yet.</p>`}<p style="margin:10px 0 0"><a href="#/day">Open today’s log</a></p></div>`;
+  const weekCard = !weekOn || !wd ? "" : `<div class="card"><div class="label">This week</div><p style="margin:0">${wd.doneN} of ${wd.planned.length} planned items done · ${wd.trainings.length} ${wd.trainings.length === 1 ? "training" : "trainings"}${wd.ratings.length ? ` · day rating ${avg(wd.ratings).toFixed(1)}` : ""}</p><p style="margin:10px 0 0"><a href="#/week">Weekly report</a></p></div>`;
   view.innerHTML = `<div class="label">Dashboard</div><h1>Today</h1>
     <div class="grid">
       <div class="card"><div class="label">System status</div>${jobs.length ? jobs.map(row).join("") : soon("")}</div>
       <div class="card"><div class="label">Today’s agenda</div>${agendaOn ? `<div class="label" style="margin-bottom:4px">${esc(dayLabel(today, today))}</div>${todayHtml}` : soon("Planning area.")}</div>
       <div class="card"><div class="label">Coming up (next six days)</div>${agendaOn ? weekHtml : soon("Planning area.")}</div>
+      ${dayCard}${weekCard}
       <div class="card"><div class="label">Projects</div>${trackerOn ? (projects.filter(p => p.status === "active").map(p => projectBlock(p, false)).join("") || `<p class="muted" style="margin:0">No active projects.</p>`) + `<p style="margin:10px 0 0"><a href="#/projects">All projects</a></p>` : soon("Projects area.")}</div>
       ${notebookOn ? `<div class="card"><div class="label">Notebook</div><p style="margin:0">${nb ? `${nbWaiting} ${nbWaiting === 1 ? "note" : "notes"} waiting to be processed.` : "Notes could not be loaded."}</p><p style="margin:10px 0 0"><a href="#/notebook">Write a note</a></p></div>` : ""}
       <div class="card"><div class="label">English report</div>${repOn ? reportHtml(rep) : soon("Study area.")}</div>
@@ -376,6 +389,245 @@ async function pageNotebook() {
   };
 }
 
+// ---------- read-modify-write of JSON files in head-data ----------
+const unb64 = s => new TextDecoder().decode(Uint8Array.from(atob(String(s).replace(/\s/g, "")), c => c.charCodeAt(0)));
+async function readJson(path, fallback) {
+  try { const m = await gh(path, true); return { data: JSON.parse(unb64(m.content)), sha: m.sha }; }
+  catch (e) { if (String(e.message).startsWith("MISSING|")) return { data: JSON.parse(JSON.stringify(fallback)), sha: null }; throw e; }
+}
+async function writeJson(path, data, sha, message) {
+  const body = { message, content: b64(JSON.stringify(data, null, 2) + "\n") };
+  if (sha) body.sha = sha;
+  return ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+// Reads the newest version, applies change(data), writes it back; one retry when someone else wrote in between.
+async function updateJson(path, fallback, change, message) {
+  for (let i = 0; i < 2; i++) {
+    const { data, sha } = await readJson(path, fallback);
+    change(data);
+    try { await writeJson(path, data, sha, message); return data; }
+    catch (e) { if (i === 0 && /^HTTP\|(409|422)/.test(String(e.message))) continue; throw e; }
+  }
+}
+const newId = p => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+function nowHM() { return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date()); }
+const hm2m = t => { if (!t) return null; const [h, m] = t.split(":").map(Number); return h * 60 + m; };
+const m2hm = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; };
+const dur = m => m == null ? "–" : m >= 60 ? `${Math.floor(m / 60)} h ${String(Math.round(m % 60)).padStart(2, "0")} min` : `${Math.round(m)} min`;
+function span(start, end) { const a = hm2m(start), b = hm2m(end); if (a == null || b == null) return null; return b >= a ? b - a : b + 1440 - a; }
+// Phone down belongs to the night before the day it is logged on; times before noon mean after midnight.
+function sleepWindow(s) { if (!s || !s.phone_down || !s.wake) return null; const a = hm2m(s.phone_down), b = hm2m(s.wake); return a >= 720 ? b + 1440 - a : b - a; }
+const avg = xs => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+// clock times around midnight are averaged on a scale that starts at noon
+const avgNight = ts => { const v = ts.filter(Boolean).map(t => { const m = hm2m(t); return m < 720 ? m + 1440 : m; }); return v.length ? m2hm(avg(v)) : null; };
+const avgDay = ts => { const v = ts.filter(Boolean).map(hm2m); return v.length ? m2hm(avg(v)) : null; };
+function mondayOf(ymd) { const [y, m, d] = ymd.split("-").map(Number); const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); return addDays(ymd, -((wd + 6) % 7)); }
+function isoWeek(ymd) { const [y, m, d] = addDays(mondayOf(ymd), 3).split("-").map(Number); return [y, Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(y, 0, 1)) / 864e5 / 7) + 1]; }
+const shortDate = ymd => { const [y, m, d] = ymd.split("-").map(Number); return `${DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()].slice(0, 3)} ${d}.${String(m).padStart(2, "0")}`; };
+const TTYPES = { calisthenics: "Calisthenics", running: "Running", other: "Other" };
+
+// ---------- agenda ticks (data/agenda-marks.json) ----------
+const MARKS_FALLBACK = { note: "Done marks for agenda items. Key: event id, or periodic rule id + '@' + date. Value: done. Written by the dashboard.", marks: {} };
+view.addEventListener("change", async ev => {
+  const box = ev.target;
+  if (!box.classList || !box.classList.contains("tick")) return;
+  const key = box.dataset.key, on = box.checked, row = box.closest(".ev");
+  box.disabled = true;
+  try {
+    await updateJson("data/agenda-marks.json", MARKS_FALLBACK, d => { d.marks = d.marks || {}; if (on) d.marks[key] = "done"; else delete d.marks[key]; }, `Agenda: ${on ? "done" : "not done"} ${key}`);
+    if (row) row.classList.toggle("done", on);
+  } catch (e) { box.checked = !on; const n = document.createElement("div"); n.innerHTML = problem(e); row ? row.after(n.firstChild) : view.prepend(n.firstChild); }
+  box.disabled = false;
+});
+
+// ---------- day log (data/daily/<date>.json) ----------
+const SUPP_FALLBACK = { note: "Supplements offered on the Day page. Removed ones stay with active false so old days still show their names.", supplements: [] };
+async function pageDay(dateArg) {
+  const today = todayWarsaw(), date = /^\d{4}-\d{2}-\d{2}$/.test(dateArg || "") ? dateArg : today;
+  const path = `data/daily/${date}.json`;
+  const [{ data: day0, sha: sha0 }, { data: supp }] = await Promise.all([readJson(path, null), readJson("data/supplements.json", SUPP_FALLBACK)]);
+  let sha = sha0;
+  const day = day0 || { date, sleep: { phone_down: null, wake: null }, rating: null, supplements: [], trainings: [], weight_kg: null };
+  day.sleep = day.sleep || {}; day.supplements = day.supplements || []; day.trainings = day.trainings || [];
+  let dirty = false, editList = false;
+  const allSupp = supp.supplements || [];
+  const draw = () => {
+    const shown = allSupp.filter(s => s.active !== false || day.supplements.includes(s.id));
+    const win = sleepWindow(day.sleep);
+    view.innerHTML = `<div class="label">Day</div>
+      <div class="dayhead"><a class="btn sec" href="#/day/${addDays(date, -1)}" aria-label="Previous day">‹</a><h1>${esc(dayLabel(date, today))}</h1>${date < today ? `<a class="btn sec" href="#/day/${addDays(date, 1)}" aria-label="Next day">›</a>` : ""}</div>
+      <div class="grid">
+        <div class="card"><div class="label">Sleep</div>
+          <div class="field"><span>Phone down last night</span><input type="time" id="pd" value="${esc(day.sleep.phone_down || "")}"></div>
+          <div class="field"><span>Woke up</span><input type="time" id="wk" value="${esc(day.sleep.wake || "")}"></div>
+          <div class="muted" style="font-size:14px;margin-top:6px">${win != null ? `From phone down to waking: ${dur(win)}` : "Fill both times to see the night’s length."}</div></div>
+        <div class="card"><div class="label">How was the day</div>
+          <div class="rating">${[1, 2, 3, 4, 5].map(n => `<button class="${day.rating === n ? "" : "sec"}" data-r="${n}">${n}</button>`).join("")}</div>
+          <div class="muted" style="font-size:14px;margin-top:8px">1 very bad · 3 ordinary · 5 very good. Tap again to clear.</div></div>
+        <div class="card"><div class="label">Training</div>
+          ${day.trainings.length ? day.trainings.map((t, i) => `<div class="row"><div><strong>${esc(TTYPES[t.type] || t.type)}</strong> <span class="muted">${esc(t.start || "?")}–${esc(t.end || "…")}${t.end ? " · " + dur(span(t.start, t.end)) : " · in progress"}</span></div>
+            <div class="acts">${!t.end ? `<button data-fin="${i}">Finish now</button>` : ""}<button class="sec x" data-del="${i}" aria-label="Remove">×</button></div></div>`).join("") : `<p class="muted" style="margin:0 0 8px">No training logged.</p>`}
+          <div class="addrow"><select id="tt">${Object.entries(TTYPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+            ${date === today ? `<button id="tnow">Start now</button>` : ""}
+            <input type="time" id="ts" aria-label="Start"><input type="time" id="te" aria-label="End"><button class="sec" id="tadd">Add</button></div>
+          <div class="muted" style="font-size:13px;margin-top:6px">Only start and end are logged. Progress is measured by the monthly tests.</div></div>
+        <div class="card"><div class="label">Supplements</div>
+          ${shown.length ? shown.map(s => `<label class="chk"><input type="checkbox" data-s="${esc(s.id)}"${day.supplements.includes(s.id) ? " checked" : ""}> ${esc(s.name)}</label>`).join("") : `<p class="muted" style="margin:0">No supplements on the list yet.</p>`}
+          ${editList ? `<div style="margin-top:12px">${allSupp.filter(s => s.active !== false).map(s => `<div class="row"><span>${esc(s.name)}</span><button class="sec x" data-rm="${esc(s.id)}" aria-label="Remove from list">×</button></div>`).join("")}
+            <div class="addrow"><input type="text" id="sname" placeholder="e.g. Vitamin D3 2000 IU"><button class="sec" id="sadd">Add to list</button></div></div>` : ""}
+          <p style="margin:10px 0 0"><a href="javascript:void 0" id="sedit">${editList ? "Done editing the list" : "Edit the list"}</a></p></div>
+        <div class="card"><div class="label">Body</div>
+          <div class="field"><span>Weight (kg, optional)</span><input type="text" class="num" id="wt" inputmode="decimal" placeholder="e.g. 72,5" value="${day.weight_kg ?? ""}"></div></div>
+      </div>
+      <div class="savebar"><button id="save"${dirty ? "" : " disabled"}>${dirty ? "Save" : "Saved"}</button><span id="dmsg" class="muted"></span></div>`;
+    bind();
+  };
+  const mark = () => { dirty = true; const b = document.getElementById("save"); b.disabled = false; b.textContent = "Save"; };
+  const save = async () => {
+    const b = document.getElementById("save"), msg = document.getElementById("dmsg");
+    b.disabled = true; b.textContent = "Saving…";
+    day.updated = new Date().toISOString();
+    try {
+      let r;
+      try { r = await writeJson(path, day, sha, `Day log ${date}`); }
+      catch (e) { if (!/^HTTP\|(409|422)/.test(String(e.message))) throw e; sha = (await readJson(path, null)).sha; r = await writeJson(path, day, sha, `Day log ${date}`); }
+      sha = r.content.sha; dirty = false; b.textContent = "Saved"; msg.textContent = "";
+    } catch (e) { b.disabled = false; b.textContent = "Save"; msg.innerHTML = problem(e); }
+  };
+  const bind = () => {
+    const $ = id => document.getElementById(id);
+    $("pd").onchange = e => { day.sleep.phone_down = e.target.value || null; draw(); mark(); };
+    $("wk").onchange = e => { day.sleep.wake = e.target.value || null; draw(); mark(); };
+    $("wt").onchange = e => { const v = parseFloat(String(e.target.value).replace(",", ".")); day.weight_kg = isFinite(v) ? Math.round(v * 10) / 10 : null; mark(); };
+    view.querySelectorAll("[data-r]").forEach(b => b.onclick = () => { const n = +b.dataset.r; day.rating = day.rating === n ? null : n; draw(); mark(); });
+    view.querySelectorAll("[data-s]").forEach(c => c.onchange = () => { const id = c.dataset.s; day.supplements = day.supplements.filter(x => x !== id); if (c.checked) day.supplements.push(id); mark(); });
+    view.querySelectorAll("[data-del]").forEach(b => b.onclick = () => { day.trainings.splice(+b.dataset.del, 1); draw(); mark(); });
+    view.querySelectorAll("[data-fin]").forEach(b => b.onclick = async () => { day.trainings[+b.dataset.fin].end = nowHM(); draw(); mark(); await save(); });
+    if ($("tnow")) $("tnow").onclick = async () => { day.trainings.push({ type: $("tt").value, start: nowHM(), end: null }); draw(); mark(); await save(); };
+    $("tadd").onclick = () => { const s = $("ts").value, e = $("te").value; if (!s) { $("ts").focus(); return; } day.trainings.push({ type: $("tt").value, start: s, end: e || null }); draw(); mark(); };
+    $("sedit").onclick = () => { editList = !editList; draw(); if (dirty) mark(); };
+    if ($("sadd")) $("sadd").onclick = async () => {
+      const name = $("sname").value.trim(); if (!name) return;
+      try {
+        const d = await updateJson("data/supplements.json", SUPP_FALLBACK, d => {
+          const ex = d.supplements.find(s => s.name.toLowerCase() === name.toLowerCase());
+          if (ex) ex.active = true; else d.supplements.push({ id: newId("sup"), name, active: true });
+        }, `Supplements: add ${name}`);
+        allSupp.splice(0, allSupp.length, ...d.supplements); draw(); if (dirty) mark();
+      } catch (e) { document.getElementById("dmsg").innerHTML = problem(e); }
+    };
+    view.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+      try {
+        const d = await updateJson("data/supplements.json", SUPP_FALLBACK, d => { const s = d.supplements.find(x => x.id === b.dataset.rm); if (s) s.active = false; }, `Supplements: remove ${b.dataset.rm}`);
+        allSupp.splice(0, allSupp.length, ...d.supplements); draw(); if (dirty) mark();
+      } catch (e) { document.getElementById("dmsg").innerHTML = problem(e); }
+    });
+    $("save").onclick = save;
+  };
+  draw();
+  window.onbeforeunload = () => dirty && location.hash.startsWith("#/day") ? true : undefined;
+}
+
+// ---------- project pages (plan checklist in data/projects.json) ----------
+async function pageProject(id) {
+  const { data } = await readJson("data/projects.json", { projects: [] });
+  const p = (data.projects || []).find(x => x.id === id);
+  if (!p) { view.innerHTML = `<div class="notice err">No project with the id ${esc(id)}. <a href="#/projects">All projects</a></div>`; return; }
+  const plan = p.plan || [], done = plan.filter(s => s.done).length, pct = plan.length ? Math.round(100 * done / plan.length) : 0;
+  const hist = plan.filter(s => s.done).sort((a, b) => b.done.localeCompare(a.done));
+  view.innerHTML = `<div class="crumbs"><a href="#/projects">Projects</a> / ${esc(p.name)}</div>
+    <div class="head" style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap"><h1>${esc(p.name)}</h1><span class="pill ${p.status === "active" ? "ok" : "none"}">${esc(PSTATE[p.status] || p.status)}</span></div>
+    ${p.summary ? `<p class="muted">${esc(p.summary)}</p>` : ""}
+    <div class="grid">
+      <div class="card"><div class="label">Plan</div>
+        ${plan.length ? `<div class="bar"><span style="width:${pct}%"></span></div><div class="muted" style="font-size:14px;margin:6px 0 4px">${done} of ${plan.length} steps done (${pct}%)</div>` : `<p class="muted" style="margin:0 0 6px">No plan yet. Add the steps below; ticking a step records the day it was done.</p>`}
+        ${plan.map(s => `<div class="row ev${s.done ? " done" : ""}"><label class="evl"><input type="checkbox" data-step="${esc(s.id)}"${s.done ? " checked" : ""}><div><span class="evt">${esc(s.text)}</span>${s.done ? `<div class="muted" style="font-size:13px">done ${esc(shortDate(s.done))}</div>` : ""}</div></label><button class="sec x" data-sdel="${esc(s.id)}" aria-label="Remove step">×</button></div>`).join("")}
+        <div class="addrow"><input type="text" id="pstep" placeholder="New step"><button class="sec" id="padd">Add step</button></div><div id="pmsg"></div></div>
+      ${(p.next || []).length ? `<div class="card"><div class="label">Next steps (noted earlier)</div><ul style="margin:0 0 0 18px;padding:0">${p.next.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+      <div class="card"><div class="label">Progress history</div>${hist.length ? hist.map(s => `<div class="row"><span>${esc(s.text)}</span><span class="muted" style="white-space:nowrap">${esc(shortDate(s.done))}</span></div>`).join("") : `<p class="muted" style="margin:0">Nothing ticked yet.</p>`}</div>
+    </div>`;
+  const change = async (fn, msg) => {
+    try { await updateJson("data/projects.json", { projects: [] }, d => { const q = d.projects.find(x => x.id === id); if (q) { q.plan = q.plan || []; fn(q); q.updated = todayWarsaw(); } }, msg); await pageProject(id); }
+    catch (e) { document.getElementById("pmsg").innerHTML = problem(e); }
+  };
+  view.querySelectorAll("[data-step]").forEach(c => c.onchange = () => change(q => { const s = q.plan.find(x => x.id === c.dataset.step); if (s) s.done = c.checked ? todayWarsaw() : null; }, `Project ${id}: step ${c.checked ? "done" : "reopened"}`));
+  view.querySelectorAll("[data-sdel]").forEach(b => b.onclick = () => { if (confirmStep(b)) change(q => { q.plan = q.plan.filter(x => x.id !== b.dataset.sdel); }, `Project ${id}: step removed`); });
+  const add = () => { const t = document.getElementById("pstep").value.trim(); if (t) change(q => q.plan.push({ id: newId("st"), text: t, done: null }), `Project ${id}: step added`); };
+  document.getElementById("padd").onclick = add;
+  document.getElementById("pstep").onkeydown = e => { if (e.key === "Enter") add(); };
+}
+// a second tap within 3 s confirms removing a step (no browser dialogs)
+function confirmStep(b) { if (b.dataset.armed) return true; b.dataset.armed = "1"; b.textContent = "Remove?"; setTimeout(() => { delete b.dataset.armed; b.textContent = "×"; }, 3000); return false; }
+
+// ---------- weekly report (#/week) ----------
+async function loadDays(from, to) {
+  let listing = [];
+  try { listing = await gh("data/daily", true); } catch (e) { if (!String(e.message).startsWith("MISSING|")) throw e; }
+  const names = listing.map(f => f.name).filter(n => /^\d{4}-\d{2}-\d{2}\.json$/.test(n) && n.slice(0, 10) >= from && n.slice(0, 10) <= to);
+  const days = await Promise.all(names.map(async n => { try { return JSON.parse(await gh("data/daily/" + n)); } catch (e) { return null; } }));
+  return Object.fromEntries(days.filter(Boolean).map(d => [d.date, d]));
+}
+// Everything the report shows, computed from the raw files; also used by the dashboard card.
+async function weekData(monday) {
+  const sunday = addDays(monday, 6), today = todayWarsaw();
+  const dates = [0, 1, 2, 3, 4, 5, 6].map(n => addDays(monday, n));
+  const [rec, one, marksF, projects, days, supp, eng, rep] = await Promise.all([
+    loadJson("data/recurring.json", { rules: [] }), loadJson("data/events.json", { events: [] }), loadJson("data/agenda-marks.json", { marks: {} }),
+    loadJson("data/projects.json", { projects: [] }), loadDays(monday, sunday), loadJson("data/supplements.json", SUPP_FALLBACK),
+    loadJson("data/english-report.json", null), loadJson(`data/reports/${monday}.json`, null)]);
+  const marks = marksF.marks || {};
+  const agenda = dates.map(d => ({ d, items: eventsOn(d, rec.rules || [], one.events || []) }));
+  const planned = agenda.flatMap(x => x.items), doneN = planned.filter(e => marks[e.key] === "done").length;
+  const proj = (projects.projects || []).map(p => ({ p, plan: p.plan || [], week: (p.plan || []).filter(s => s.done && s.done >= monday && s.done <= sunday) })).filter(x => x.plan.length);
+  const logged = dates.map(d => days[d]).filter(Boolean);
+  const trainings = dates.flatMap(d => ((days[d] || {}).trainings || []).map(t => Object.assign({ date: d, min: span(t.start, t.end) }, t)));
+  const byType = {}; trainings.forEach(t => { const b = byType[t.type] = byType[t.type] || { n: 0, min: 0 }; b.n++; b.min += t.min || 0; });
+  const elapsed = dates.filter(d => d <= today).length;
+  const suppUse = (supp.supplements || []).map(s => ({ s, n: logged.filter(d => (d.supplements || []).includes(s.id)).length })).filter(x => x.s.active !== false || x.n);
+  const ratings = logged.filter(d => d.rating).map(d => d.rating);
+  const weights = dates.map(d => days[d] && days[d].weight_kg ? { d, w: days[d].weight_kg } : null).filter(Boolean);
+  const english = eng && eng.period && eng.period[0] === monday ? eng : null;
+  return { monday, sunday, today, dates, days, marks, agenda, planned, doneN, proj, logged, trainings, byType, elapsed, suppUse, ratings, weights, english, rep };
+}
+async function pageWeek(arg) {
+  const today = todayWarsaw(), monday = mondayOf(/^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : today);
+  const w = await weekData(monday), [, wk] = isoWeek(monday), current = monday === mondayOf(today);
+  const none = t => `<p class="muted" style="margin:0">${t}</p>`;
+  const nights = w.dates.map(d => ({ d, s: (w.days[d] || {}).sleep })).filter(x => x.s && (x.s.phone_down || x.s.wake));
+  const wins = nights.map(x => sleepWindow(x.s)).filter(x => x != null);
+  const tTotal = w.trainings.reduce((a, t) => a + (t.min || 0), 0);
+  view.innerHTML = `<div class="label">Weekly report</div>
+    <div class="dayhead"><a class="btn sec" href="#/week/${addDays(monday, -7)}" aria-label="Previous week">‹</a><h1>Week ${wk}: ${esc(shortDate(monday))} – ${esc(shortDate(w.sunday))}</h1>${!current ? `<a class="btn sec" href="#/week/${addDays(monday, 7)}" aria-label="Next week">›</a>` : ""}</div>
+    ${current ? `<p class="muted">This week so far (${w.elapsed} of 7 days). The comment is written on the Monday night after the week ends.</p>` : ""}
+    ${w.rep && w.rep.comment ? `<div class="card"><div class="label">Comment</div><p style="margin:0;white-space:pre-wrap">${esc(w.rep.comment)}</p></div>` : ""}
+    <div class="grid">
+      <div class="card"><div class="label">Plan</div>
+        ${w.planned.length ? `<div style="margin-bottom:6px"><strong>${w.doneN}</strong> of ${w.planned.length} planned items done</div>` : ""}
+        ${w.agenda.filter(x => x.items.length).map(x => `<div class="label" style="margin-top:12px">${esc(shortDate(x.d))}</div>${x.items.map(e => evHtml(e, w.marks)).join("")}`).join("") || none("Nothing was planned for this week.")}</div>
+      <div class="card"><div class="label">Projects</div>
+        ${w.proj.length ? w.proj.map(({ p, plan, week }) => { const dn = plan.filter(s => s.done).length, pct = Math.round(100 * dn / plan.length);
+          return `<div class="row" style="display:block"><div style="display:flex;justify-content:space-between;gap:12px"><a href="#/projects/${esc(p.id)}">${esc(p.name)}</a><span class="muted">${pct}%</span></div><div class="bar"><span style="width:${pct}%"></span></div>
+            ${week.length ? `<ul style="margin:6px 0 0 18px;padding:0">${week.map(s => `<li>${esc(s.text)}</li>`).join("")}</ul>` : `<div class="muted" style="font-size:14px;margin-top:4px">No step ticked this week.</div>`}</div>`; }).join("")
+          : none("No project has a plan with steps yet. Open a project and add its steps.")}</div>
+      <div class="card"><div class="label">Training</div>
+        ${w.trainings.length ? `<div><strong>${w.trainings.length}</strong> ${w.trainings.length === 1 ? "session" : "sessions"} · ${dur(tTotal)}</div>
+          <div class="muted" style="font-size:14px">${Object.entries(w.byType).map(([k, b]) => `${esc(TTYPES[k] || k)}: ${b.n} × · ${dur(b.min)}`).join("<br>")}</div>
+          ${w.trainings.map(t => `<div class="row"><span>${esc(shortDate(t.date))} · ${esc(TTYPES[t.type] || t.type)}</span><span class="muted">${esc(t.start || "?")}–${esc(t.end || "…")}</span></div>`).join("")}` : none("No training logged.")}</div>
+      <div class="card"><div class="label">Sleep</div>
+        ${nights.length ? `<div class="muted" style="font-size:14px">Averages: phone down ${avgNight(nights.map(x => x.s.phone_down)) || "–"} · woke ${avgDay(nights.map(x => x.s.wake)) || "–"} · night ${dur(avg(wins))}</div>
+          ${nights.map(x => `<div class="row"><span>${esc(shortDate(x.d))}</span><span class="muted">${esc(x.s.phone_down || "?")} → ${esc(x.s.wake || "?")}${sleepWindow(x.s) != null ? " · " + dur(sleepWindow(x.s)) : ""}</span></div>`).join("")}` : none("No nights logged.")}
+        <div class="muted" style="font-size:13px;margin-top:6px">Each row is the night before that day.</div></div>
+      <div class="card"><div class="label">Day rating</div>
+        ${w.ratings.length ? `<div><strong>${avg(w.ratings).toFixed(1)}</strong> on average (${w.ratings.length} ${w.ratings.length === 1 ? "day" : "days"} rated)</div>
+          <div class="dots">${w.dates.map(d => { const r = (w.days[d] || {}).rating; return `<div><span class="dot r${r || 0}">${r || "·"}</span><span class="muted">${esc(shortDate(d).slice(0, 2))}</span></div>`; }).join("")}</div>` : none("No day rated.")}</div>
+      <div class="card"><div class="label">Supplements</div>
+        ${w.suppUse.length ? w.suppUse.map(x => `<div class="row"><span>${esc(x.s.name)}</span><span class="muted">${x.n} of ${w.elapsed} days</span></div>`).join("") : none("No supplements on the list.")}
+        ${w.weights.length ? `<div class="muted" style="font-size:14px;margin-top:8px">Weight: ${w.weights.map(x => `${esc(shortDate(x.d).slice(0, 3))} ${x.w} kg`).join(" · ")}</div>` : ""}</div>
+      <div class="card"><div class="label">English</div>${w.english ? reportHtml(w.english) : none("No English report for this week.")}</div>
+      <div class="card"><div class="label">Screen time</div>${none("Not built yet: needs a tracking app on the phone and the computer (a later stage).")}</div>
+    </div>`;
+}
+
 function pageSettings() {
   const has = !!getToken();
   view.innerHTML = `<div class="label">Settings</div><h1>Access to your data</h1>
@@ -400,7 +652,10 @@ async function route() {
   view.innerHTML = `<p class="muted">Loading…</p>`;
   try {
     if (parts[0] === "settings") pageSettings();
+    else if (parts[0] === "projects" && parts[1]) await pageProject(parts[1]);
     else if (parts[0] === "projects") await pageProjects();
+    else if (parts[0] === "day") await pageDay(parts[1]);
+    else if (parts[0] === "week") await pageWeek(parts[1]);
     else if (parts[0] === "notebook") await pageNotebook();
     else if (parts[0] === "manual" && parts[1]) await pageManualArea(parts[1], parts[2]);
     else if (parts[0] === "manual") await pageManualOverview();

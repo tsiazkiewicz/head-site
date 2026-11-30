@@ -13,9 +13,10 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 body { font: 16px/1.55 Roboto, system-ui, -apple-system, "Segoe UI", sans-serif; }
-.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--divider); position: sticky; top: 0; background: var(--bg); z-index: 5; }
+.top { flex-wrap: wrap; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--divider); position: sticky; top: 0; background: var(--bg); z-index: 5; }
 .brand { font-family: "Source Serif 4", Georgia, serif; font-weight: 600; font-size: 22px; color: var(--text); text-decoration: none; }
-nav a { color: var(--text2); text-decoration: none; margin-left: 18px; padding-bottom: 3px; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+nav a { color: var(--text2); text-decoration: none; padding-bottom: 3px; }
 nav a.on { color: var(--primary); border-bottom: 2px solid var(--primary); }
 main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 80px; }
 h1, h2, h3 { font-family: "Source Serif 4", Georgia, serif; font-weight: 600; line-height: 1.25; }
@@ -27,7 +28,7 @@ p { max-width: 68ch; }
 .muted { color: var(--text2); }
 a { color: var(--primary); }
 .card { background: var(--surface); border: 1px solid var(--divider); border-radius: 18px; padding: 20px; margin: 16px 0; }
-.grid { margin-top: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.grid { align-items: start; margin-top: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
 .grid .card { margin: 0; }
 .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--divider); }
 .row:first-of-type { border-top: 0; }
@@ -75,3 +76,34 @@ svg .area text.s { fill: var(--text2); font-size: 12px; font-family: Roboto, sys
 svg .edge { fill: none; stroke: var(--text2); stroke-width: 1.4; }
 svg marker path { fill: var(--text2); }
 svg a { cursor: pointer; }
+/* day log, project pages, weekly report */
+.dayhead { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.dayhead h1 { margin: 0; }
+a.btn { text-decoration: none; display: inline-block; line-height: 1.2; }
+a.btn.sec { background: transparent; color: var(--primary); }
+.field { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 0; }
+input[type=time], input.num { font: inherit; padding: 8px 10px; border-radius: 12px; border: 1px solid var(--divider); background: var(--surface); color: var(--text); }
+input.num { width: 110px; }
+.rating { display: flex; gap: 8px; flex-wrap: wrap; }
+.rating button { min-width: 48px; }
+.addrow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.addrow input[type=text] { flex: 1 1 180px; width: auto; }
+.acts { display: flex; gap: 8px; }
+button.x { padding: 4px 12px; border-color: var(--divider); color: var(--text2); }
+.chk { display: flex; gap: 10px; align-items: center; padding: 7px 0; }
+input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--primary); flex: none; }
+.evl { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; flex: 1; }
+.evl input { margin-top: 3px; }
+.ev.done .evt { text-decoration: line-through; color: var(--text2); }
+.savebar { position: sticky; bottom: 0; background: var(--bg); padding: 12px 0; display: flex; gap: 12px; align-items: center; border-top: 1px solid var(--divider); margin-top: 16px; }
+.savebar .notice { margin: 0; }
+.bar { height: 8px; border-radius: 99px; background: var(--variant); overflow: hidden; margin-top: 6px; }
+.bar span { display: block; height: 100%; background: var(--primary); }
+.dots { display: flex; gap: 10px; margin-top: 10px; }
+.dots > div { display: flex; flex-direction: column; align-items: center; font-size: 12px; gap: 2px; }
+.dot { width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 14px; background: var(--variant); color: var(--text2); }
+.dot.r1, .dot.r2 { background: var(--error-c); color: var(--error); }
+.dot.r3 { background: var(--secondary-c); color: var(--secondary); }
+.dot.r4, .dot.r5 { background: var(--primary-c); color: var(--primary); }
+.pname { color: var(--text); text-decoration: none; }
+.pname:hover strong { text-decoration: underline; }
