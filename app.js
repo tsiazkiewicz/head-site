@@ -207,10 +207,10 @@ function eventsOn(ymd, rules, events) {
   return list.sort((a, b) => (a.time || "").localeCompare(b.time || ""));
 }
 // marks: { key: "done" } from data/agenda-marks.json; key = event id, or rule id + "@" + date for periodic items
-const evHtml = (e, marks) => {
+const evHtml = (e, marks, deletable) => {
   const done = marks && marks[e.key] === "done";
   const tick = marks ? `<input type="checkbox" class="tick" data-key="${esc(e.key)}"${done ? " checked" : ""} aria-label="Done">` : "";
-  return `<div class="row ev${done ? " done" : ""}"><label class="evl">${tick}<div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}<span class="evt">${esc(e.title)}</span>${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></label></div>`;
+  return `<div class="row ev${done ? " done" : ""}"><label class="evl">${tick}<div>${e.time ? `<span class="muted">${esc(e.time)}</span> ` : ""}<span class="evt">${esc(e.title)}</span>${e.note ? `<div class="muted" style="font-size:13px">${esc(e.note)}</div>` : ""}</div></label>${deletable ? `<button class="sec x" data-evdel="${esc(e.id)}" aria-label="Remove">×</button>` : ""}</div>`;
 };
 function dayLabel(ymd, today) {
   const [y, m, d] = ymd.split("-").map(Number), wd = DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
@@ -280,10 +280,10 @@ async function pageDashboard() {
   };
   const soon = n => `<p class="muted" style="margin:0">Not built yet. ${esc(n)}</p>`;
   const dayOn = feats.some(f => f.id === "daily-log" && f.status === "live"), weekOn = feats.some(f => f.id === "weekly-report" && f.status === "live");
-  const wd = weekOn || dayOn ? await weekData(mondayOf(today)).catch(() => null) : null;
-  const td = wd && wd.days[today];
-  const dayCard = !dayOn ? "" : `<div class="card"><div class="label">Today’s log</div>${td ? `<p style="margin:0">${[td.sleep && td.sleep.wake ? "sleep" : "", td.rating ? "rating " + td.rating : "", (td.trainings || []).length ? (td.trainings || []).length + " training" : "", (td.supplements || []).length ? (td.supplements || []).length + " supplements" : ""].filter(Boolean).join(" · ") || "Started, nothing filled yet."}</p>` : `<p class="muted" style="margin:0">Nothing logged today yet.</p>`}<p style="margin:10px 0 0"><a href="#/day">Open today’s log</a></p></div>`;
-  const weekCard = !weekOn || !wd ? "" : `<div class="card"><div class="label">This week</div><p style="margin:0">${wd.doneN} of ${wd.planned.length} planned items done · ${wd.trainings.length} ${wd.trainings.length === 1 ? "training" : "trainings"}${wd.ratings.length ? ` · day rating ${avg(wd.ratings).toFixed(1)}` : ""}</p><p style="margin:10px 0 0"><a href="#/week">Weekly report</a></p></div>`;
+  const lt = logicalToday(), wd = weekOn || dayOn ? await weekData(mondayOf(lt)).catch(() => null) : null;
+  const td = wd && wd.days[lt];
+  const dayCard = !dayOn ? "" : `<div class="card"><div class="label">Today’s log</div>${td ? `<p style="margin:0">${[td.wake ? "woke " + td.wake : "", td.rating ? "rating " + td.rating : "", (td.trainings || []).length ? (td.trainings || []).length + " training" : "", (td.supplements || []).length ? (td.supplements || []).length + " supplements" : ""].filter(Boolean).join(" · ") || "Started, nothing filled yet."}</p>` : `<p class="muted" style="margin:0">Nothing logged today yet.</p>`}<p style="margin:10px 0 0"><a href="#/day">Open today’s log</a></p></div>`;
+  const weekCard = !weekOn || !wd ? "" : `<div class="card"><div class="label">This week</div><p style="margin:0">${wd.doneN} of ${wd.planned.length} planned items done · ${wd.trainings.length} ${wd.trainings.length === 1 ? "training" : "trainings"}</p><p style="margin:10px 0 0"><a href="#/week">Weekly report</a></p></div>`;
   view.innerHTML = `<div class="label">Dashboard</div><h1>Today</h1>
     <div class="grid">
       <div class="card"><div class="label">System status</div>${jobs.length ? jobs.map(row).join("") : soon("")}</div>
@@ -415,8 +415,6 @@ const hm2m = t => { if (!t) return null; const [h, m] = t.split(":").map(Number)
 const m2hm = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; };
 const dur = m => m == null ? "–" : m >= 60 ? `${Math.floor(m / 60)} h ${String(Math.round(m % 60)).padStart(2, "0")} min` : `${Math.round(m)} min`;
 function span(start, end) { const a = hm2m(start), b = hm2m(end); if (a == null || b == null) return null; return b >= a ? b - a : b + 1440 - a; }
-// Phone down belongs to the night before the day it is logged on; times before noon mean after midnight.
-function sleepWindow(s) { if (!s || !s.phone_down || !s.wake) return null; const a = hm2m(s.phone_down), b = hm2m(s.wake); return a >= 720 ? b + 1440 - a : b - a; }
 const avg = xs => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
 // clock times around midnight are averaged on a scale that starts at noon
 const avgNight = ts => { const v = ts.filter(Boolean).map(t => { const m = hm2m(t); return m < 720 ? m + 1440 : m; }); return v.length ? m2hm(avg(v)) : null; };
@@ -441,43 +439,42 @@ view.addEventListener("change", async ev => {
 });
 
 // ---------- day log (data/daily/<date>.json) ----------
+// One file per day: wake = end of the night before (sleep "to"), phone_off = start of the night after (sleep "from";
+// a time before noon means after midnight), rating 1-5, supplements (ids), trainings (type, start, end).
 const SUPP_FALLBACK = { note: "Supplements offered on the Day page. Removed ones stay with active false so old days still show their names.", supplements: [] };
+// Until 04:00 the day you are in is still yesterday (you have not slept yet).
+function logicalToday() { const t = todayWarsaw(); return hm2m(nowHM()) < 240 ? addDays(t, -1) : t; }
+const swatches = (cur, attr) => `<div class="rating">${[1, 2, 3, 4, 5].map(n => `<button class="sw c${n}${cur === n ? " on" : ""}" ${attr}="${n}" aria-label="${n} of 5" aria-pressed="${cur === n}"></button>`).join("")}</div>`;
 async function pageDay(dateArg) {
-  const today = todayWarsaw(), date = /^\d{4}-\d{2}-\d{2}$/.test(dateArg || "") ? dateArg : today;
+  const today = logicalToday(), date = /^\d{4}-\d{2}-\d{2}$/.test(dateArg || "") ? dateArg : today;
   const path = `data/daily/${date}.json`;
   const [{ data: day0, sha: sha0 }, { data: supp }] = await Promise.all([readJson(path, null), readJson("data/supplements.json", SUPP_FALLBACK)]);
   let sha = sha0;
-  const day = day0 || { date, sleep: { phone_down: null, wake: null }, rating: null, supplements: [], trainings: [], weight_kg: null };
-  day.sleep = day.sleep || {}; day.supplements = day.supplements || []; day.trainings = day.trainings || [];
+  const day = day0 || { date, wake: null, rating: null, supplements: [], trainings: [], phone_off: null };
+  day.supplements = day.supplements || []; day.trainings = day.trainings || [];
   let dirty = false, editList = false;
   const allSupp = supp.supplements || [];
   const draw = () => {
     const shown = allSupp.filter(s => s.active !== false || day.supplements.includes(s.id));
-    const win = sleepWindow(day.sleep);
     view.innerHTML = `<div class="label">Day</div>
       <div class="dayhead"><a class="btn sec" href="#/day/${addDays(date, -1)}" aria-label="Previous day">‹</a><h1>${esc(dayLabel(date, today))}</h1>${date < today ? `<a class="btn sec" href="#/day/${addDays(date, 1)}" aria-label="Next day">›</a>` : ""}</div>
       <div class="grid">
-        <div class="card"><div class="label">Sleep</div>
-          <div class="field"><span>Phone down last night</span><input type="time" id="pd" value="${esc(day.sleep.phone_down || "")}"></div>
-          <div class="field"><span>Woke up</span><input type="time" id="wk" value="${esc(day.sleep.wake || "")}"></div>
-          <div class="muted" style="font-size:14px;margin-top:6px">${win != null ? `From phone down to waking: ${dur(win)}` : "Fill both times to see the night’s length."}</div></div>
-        <div class="card"><div class="label">How was the day</div>
-          <div class="rating">${[1, 2, 3, 4, 5].map(n => `<button class="${day.rating === n ? "" : "sec"}" data-r="${n}">${n}</button>`).join("")}</div>
-          <div class="muted" style="font-size:14px;margin-top:8px">1 very bad · 3 ordinary · 5 very good. Tap again to clear.</div></div>
+        <div class="card"><div class="label">Wake up</div>
+          <div class="field"><span>Sleep to</span><input type="time" id="wk" value="${esc(day.wake || "")}"></div></div>
         <div class="card"><div class="label">Training</div>
           ${day.trainings.length ? day.trainings.map((t, i) => `<div class="row"><div><strong>${esc(TTYPES[t.type] || t.type)}</strong> <span class="muted">${esc(t.start || "?")}–${esc(t.end || "…")}${t.end ? " · " + dur(span(t.start, t.end)) : " · in progress"}</span></div>
             <div class="acts">${!t.end ? `<button data-fin="${i}">Finish now</button>` : ""}<button class="sec x" data-del="${i}" aria-label="Remove">×</button></div></div>`).join("") : `<p class="muted" style="margin:0 0 8px">No training logged.</p>`}
           <div class="addrow"><select id="tt">${Object.entries(TTYPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
             ${date === today ? `<button id="tnow">Start now</button>` : ""}
-            <input type="time" id="ts" aria-label="Start"><input type="time" id="te" aria-label="End"><button class="sec" id="tadd">Add</button></div>
-          <div class="muted" style="font-size:13px;margin-top:6px">Only start and end are logged. Progress is measured by the monthly tests.</div></div>
+            <input type="time" id="ts" aria-label="Start"><input type="time" id="te" aria-label="End"><button class="sec" id="tadd">Add</button></div></div>
         <div class="card"><div class="label">Supplements</div>
           ${shown.length ? shown.map(s => `<label class="chk"><input type="checkbox" data-s="${esc(s.id)}"${day.supplements.includes(s.id) ? " checked" : ""}> ${esc(s.name)}</label>`).join("") : `<p class="muted" style="margin:0">No supplements on the list yet.</p>`}
           ${editList ? `<div style="margin-top:12px">${allSupp.filter(s => s.active !== false).map(s => `<div class="row"><span>${esc(s.name)}</span><button class="sec x" data-rm="${esc(s.id)}" aria-label="Remove from list">×</button></div>`).join("")}
             <div class="addrow"><input type="text" id="sname" placeholder="e.g. Vitamin D3 2000 IU"><button class="sec" id="sadd">Add to list</button></div></div>` : ""}
           <p style="margin:10px 0 0"><a href="javascript:void 0" id="sedit">${editList ? "Done editing the list" : "Edit the list"}</a></p></div>
-        <div class="card"><div class="label">Body</div>
-          <div class="field"><span>Weight (kg, optional)</span><input type="text" class="num" id="wt" inputmode="decimal" placeholder="e.g. 72,5" value="${day.weight_kg ?? ""}"></div></div>
+        <div class="card"><div class="label">How was the day</div>${swatches(day.rating, "data-r")}</div>
+        <div class="card"><div class="label">Phone off</div>
+          <div class="field"><span>Sleep from</span><span class="acts"><input type="time" id="po" value="${esc(day.phone_off || "")}">${date === today ? `<button id="ponow">Now</button>` : ""}</span></div></div>
       </div>
       <div class="savebar"><button id="save"${dirty ? "" : " disabled"}>${dirty ? "Save" : "Saved"}</button><span id="dmsg" class="muted"></span></div>`;
     bind();
@@ -496,9 +493,9 @@ async function pageDay(dateArg) {
   };
   const bind = () => {
     const $ = id => document.getElementById(id);
-    $("pd").onchange = e => { day.sleep.phone_down = e.target.value || null; draw(); mark(); };
-    $("wk").onchange = e => { day.sleep.wake = e.target.value || null; draw(); mark(); };
-    $("wt").onchange = e => { const v = parseFloat(String(e.target.value).replace(",", ".")); day.weight_kg = isFinite(v) ? Math.round(v * 10) / 10 : null; mark(); };
+    $("wk").onchange = e => { day.wake = e.target.value || null; mark(); };
+    $("po").onchange = e => { day.phone_off = e.target.value || null; mark(); };
+    if ($("ponow")) $("ponow").onclick = async () => { day.phone_off = nowHM(); draw(); mark(); await save(); };
     view.querySelectorAll("[data-r]").forEach(b => b.onclick = () => { const n = +b.dataset.r; day.rating = day.rating === n ? null : n; draw(); mark(); });
     view.querySelectorAll("[data-s]").forEach(c => c.onchange = () => { const id = c.dataset.s; day.supplements = day.supplements.filter(x => x !== id); if (c.checked) day.supplements.push(id); mark(); });
     view.querySelectorAll("[data-del]").forEach(b => b.onclick = () => { day.trainings.splice(+b.dataset.del, 1); draw(); mark(); });
@@ -525,7 +522,6 @@ async function pageDay(dateArg) {
     $("save").onclick = save;
   };
   draw();
-  window.onbeforeunload = () => dirty && location.hash.startsWith("#/day") ? true : undefined;
 }
 
 // ---------- project pages (plan checklist in data/projects.json) ----------
@@ -559,7 +555,7 @@ async function pageProject(id) {
 // a second tap within 3 s confirms removing a step (no browser dialogs)
 function confirmStep(b) { if (b.dataset.armed) return true; b.dataset.armed = "1"; b.textContent = "Remove?"; setTimeout(() => { delete b.dataset.armed; b.textContent = "×"; }, 3000); return false; }
 
-// ---------- weekly report (#/week) ----------
+// ---------- reports: shared period data ----------
 async function loadDays(from, to) {
   let listing = [];
   try { listing = await gh("data/daily", true); } catch (e) { if (!String(e.message).startsWith("MISSING|")) throw e; }
@@ -567,65 +563,164 @@ async function loadDays(from, to) {
   const days = await Promise.all(names.map(async n => { try { return JSON.parse(await gh("data/daily/" + n)); } catch (e) { return null; } }));
   return Object.fromEntries(days.filter(Boolean).map(d => [d.date, d]));
 }
-// Everything the report shows, computed from the raw files; also used by the dashboard card.
-async function weekData(monday) {
-  const sunday = addDays(monday, 6), today = todayWarsaw();
-  const dates = [0, 1, 2, 3, 4, 5, 6].map(n => addDays(monday, n));
-  const [rec, one, marksF, projects, days, supp, eng, rep] = await Promise.all([
+// Everything the reports show for the days from..to, computed from the raw files.
+async function periodData(from, to) {
+  const today = logicalToday(), dates = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) dates.push(d);
+  const [rec, one, marksF, projects, days, supp] = await Promise.all([
     loadJson("data/recurring.json", { rules: [] }), loadJson("data/events.json", { events: [] }), loadJson("data/agenda-marks.json", { marks: {} }),
-    loadJson("data/projects.json", { projects: [] }), loadDays(monday, sunday), loadJson("data/supplements.json", SUPP_FALLBACK),
-    loadJson("data/english-report.json", null), loadJson(`data/reports/${monday}.json`, null)]);
+    loadJson("data/projects.json", { projects: [] }), loadDays(from, addDays(to, 1)), loadJson("data/supplements.json", SUPP_FALLBACK)]);
   const marks = marksF.marks || {};
   const agenda = dates.map(d => ({ d, items: eventsOn(d, rec.rules || [], one.events || []) }));
   const planned = agenda.flatMap(x => x.items), doneN = planned.filter(e => marks[e.key] === "done").length;
-  const proj = (projects.projects || []).map(p => ({ p, plan: p.plan || [], week: (p.plan || []).filter(s => s.done && s.done >= monday && s.done <= sunday) })).filter(x => x.plan.length);
+  const proj = (projects.projects || []).map(p => ({ p, plan: p.plan || [], done: (p.plan || []).filter(s => s.done && s.done >= from && s.done <= to) })).filter(x => x.plan.length);
   const logged = dates.map(d => days[d]).filter(Boolean);
   const trainings = dates.flatMap(d => ((days[d] || {}).trainings || []).map(t => Object.assign({ date: d, min: span(t.start, t.end) }, t)));
   const byType = {}; trainings.forEach(t => { const b = byType[t.type] = byType[t.type] || { n: 0, min: 0 }; b.n++; b.min += t.min || 0; });
   const elapsed = dates.filter(d => d <= today).length;
   const suppUse = (supp.supplements || []).map(s => ({ s, n: logged.filter(d => (d.supplements || []).includes(s.id)).length })).filter(x => x.s.active !== false || x.n);
   const ratings = logged.filter(d => d.rating).map(d => d.rating);
-  const weights = dates.map(d => days[d] && days[d].weight_kg ? { d, w: days[d].weight_kg } : null).filter(Boolean);
-  const english = eng && eng.period && eng.period[0] === monday ? eng : null;
-  return { monday, sunday, today, dates, days, marks, agenda, planned, doneN, proj, logged, trainings, byType, elapsed, suppUse, ratings, weights, english, rep };
+  // night of D: phone off on D (sleep from) to wake-up on D+1 (sleep to)
+  const nights = dates.map(d => ({ d, from: (days[d] || {}).phone_off || null, to: (days[addDays(d, 1)] || {}).wake || null })).filter(n => n.from || n.to)
+    .map(n => Object.assign(n, { len: n.from && n.to ? (hm2m(n.from) >= 720 ? hm2m(n.to) + 1440 - hm2m(n.from) : hm2m(n.to) - hm2m(n.from)) : null }));
+  return { from, to, today, dates, days, marks, agenda, planned, doneN, proj, logged, trainings, byType, elapsed, suppUse, ratings, nights };
 }
+const none = t => `<p class="muted" style="margin:0">${t}</p>`;
+const nightName = d => `${shortDate(d).slice(0, 3)}→${shortDate(addDays(d, 1)).slice(0, 3)}`;
+function trainingHtml(w, list) {
+  const total = w.trainings.reduce((a, t) => a + (t.min || 0), 0), daysTrained = new Set(w.trainings.map(t => t.date)).size;
+  if (!w.trainings.length) return none("No training logged.");
+  return `<div><strong>${w.trainings.length}</strong> ${w.trainings.length === 1 ? "session" : "sessions"} · ${dur(total)} · ${daysTrained} ${daysTrained === 1 ? "day" : "days"}</div>
+    <div class="muted" style="font-size:14px">${Object.entries(w.byType).map(([k, b]) => `${esc(TTYPES[k] || k)}: ${b.n} × · ${dur(b.min)}`).join("<br>")}</div>
+    ${list ? w.trainings.map(t => `<div class="row"><span>${esc(shortDate(t.date))} · ${esc(TTYPES[t.type] || t.type)}</span><span class="muted">${esc(t.start || "?")}–${esc(t.end || "…")}</span></div>`).join("") : ""}`;
+}
+function sleepHtml(w, list) {
+  if (!w.nights.length) return none("No nights logged.");
+  const lens = w.nights.map(n => n.len).filter(x => x != null);
+  return `<div class="muted" style="font-size:14px">Averages: from ${avgNight(w.nights.map(n => n.from)) || "–"} · to ${avgDay(w.nights.map(n => n.to)) || "–"} · night ${dur(avg(lens))}</div>
+    ${list ? w.nights.map(n => `<div class="row"><span>${esc(nightName(n.d))}</span><span class="muted">${esc(n.from || "?")} → ${esc(n.to || "?")}${n.len != null ? " · " + dur(n.len) : ""}</span></div>`).join("") : `<div class="muted" style="font-size:14px">${w.nights.length} nights logged.</div>`}`;
+}
+const suppHtml = w => w.suppUse.length ? w.suppUse.map(x => `<div class="row"><span>${esc(x.s.name)}</span><span class="muted">${x.n} of ${w.elapsed} days</span></div>`).join("") : none("No supplements on the list.");
+
+// ---------- weekly report (#/week) ----------
+async function weekData(monday) { return periodData(monday, addDays(monday, 6)); }
 async function pageWeek(arg) {
-  const today = todayWarsaw(), monday = mondayOf(/^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : today);
-  const w = await weekData(monday), [, wk] = isoWeek(monday), current = monday === mondayOf(today);
-  const none = t => `<p class="muted" style="margin:0">${t}</p>`;
-  const nights = w.dates.map(d => ({ d, s: (w.days[d] || {}).sleep })).filter(x => x.s && (x.s.phone_down || x.s.wake));
-  const wins = nights.map(x => sleepWindow(x.s)).filter(x => x != null);
-  const tTotal = w.trainings.reduce((a, t) => a + (t.min || 0), 0);
-  view.innerHTML = `<div class="label">Weekly report</div>
-    <div class="dayhead"><a class="btn sec" href="#/week/${addDays(monday, -7)}" aria-label="Previous week">‹</a><h1>Week ${wk}: ${esc(shortDate(monday))} – ${esc(shortDate(w.sunday))}</h1>${!current ? `<a class="btn sec" href="#/week/${addDays(monday, 7)}" aria-label="Next week">›</a>` : ""}</div>
-    ${current ? `<p class="muted">This week so far (${w.elapsed} of 7 days). The comment is written on the Monday night after the week ends.</p>` : ""}
-    ${w.rep && w.rep.comment ? `<div class="card"><div class="label">Comment</div><p style="margin:0;white-space:pre-wrap">${esc(w.rep.comment)}</p></div>` : ""}
+  const today = logicalToday(), monday = mondayOf(/^\d{4}-\d{2}-\d{2}$/.test(arg || "") ? arg : arg === "next" ? addDays(today, 7) : today);
+  const w = await weekData(monday), [, wk] = isoWeek(monday), cur = mondayOf(today), sunday = addDays(monday, 6);
+  const when = monday === cur ? "This week" : monday === addDays(cur, 7) ? "Next week" : monday < cur ? "" : "Planned week";
+  const engF = monday <= cur ? await loadJson("data/english-report.json", null) : null, english = engF && engF.period && engF.period[0] === monday ? engF : null;
+  const future = monday > cur;
+  view.innerHTML = `<div class="label">Weekly report${when ? " · " + when : ""}</div>
+    <div class="dayhead"><a class="btn sec" href="#/week/${addDays(monday, -7)}" aria-label="Previous week">‹</a><h1>Week ${wk}: ${esc(shortDate(monday))} – ${esc(shortDate(sunday))}</h1><a class="btn sec" href="#/week/${addDays(monday, 7)}" aria-label="Next week">›</a></div>
+    ${monday === cur ? `<p class="muted">So far: ${w.elapsed} of 7 days. <a href="#/week/${addDays(monday, 7)}">Plan next week</a></p>` : ""}
     <div class="grid">
       <div class="card"><div class="label">Plan</div>
-        ${w.planned.length ? `<div style="margin-bottom:6px"><strong>${w.doneN}</strong> of ${w.planned.length} planned items done</div>` : ""}
-        ${w.agenda.filter(x => x.items.length).map(x => `<div class="label" style="margin-top:12px">${esc(shortDate(x.d))}</div>${x.items.map(e => evHtml(e, w.marks)).join("")}`).join("") || none("Nothing was planned for this week.")}</div>
+        ${w.planned.length && !future ? `<div style="margin-bottom:6px"><strong>${w.doneN}</strong> of ${w.planned.length} planned items done</div>` : ""}
+        ${w.agenda.filter(x => x.items.length).map(x => `<div class="label" style="margin-top:12px">${esc(shortDate(x.d))}</div>${x.items.map(e => evHtml(e, w.marks, !e.type)).join("")}`).join("") || none("Nothing planned for this week.")}
+        <div class="addrow"><select id="pday">${w.dates.map(d => `<option value="${d}"${d === (today >= monday && today <= sunday ? today : monday) ? " selected" : ""}>${esc(shortDate(d))}</option>`).join("")}</select>
+          <input type="time" id="ptime" aria-label="Time (optional)"><input type="text" id="ptitle" placeholder="Add to the plan"><button class="sec" id="padd">Add</button></div><div id="pmsg"></div></div>
+      ${future ? "" : `
       <div class="card"><div class="label">Projects</div>
-        ${w.proj.length ? w.proj.map(({ p, plan, week }) => { const dn = plan.filter(s => s.done).length, pct = Math.round(100 * dn / plan.length);
+        ${w.proj.length ? w.proj.map(({ p, plan, done }) => { const dn = plan.filter(s => s.done).length, pct = Math.round(100 * dn / plan.length);
           return `<div class="row" style="display:block"><div style="display:flex;justify-content:space-between;gap:12px"><a href="#/projects/${esc(p.id)}">${esc(p.name)}</a><span class="muted">${pct}%</span></div><div class="bar"><span style="width:${pct}%"></span></div>
-            ${week.length ? `<ul style="margin:6px 0 0 18px;padding:0">${week.map(s => `<li>${esc(s.text)}</li>`).join("")}</ul>` : `<div class="muted" style="font-size:14px;margin-top:4px">No step ticked this week.</div>`}</div>`; }).join("")
+            ${done.length ? `<ul style="margin:6px 0 0 18px;padding:0">${done.map(s => `<li>${esc(s.text)}</li>`).join("")}</ul>` : `<div class="muted" style="font-size:14px;margin-top:4px">No step ticked this week.</div>`}</div>`; }).join("")
           : none("No project has a plan with steps yet. Open a project and add its steps.")}</div>
-      <div class="card"><div class="label">Training</div>
-        ${w.trainings.length ? `<div><strong>${w.trainings.length}</strong> ${w.trainings.length === 1 ? "session" : "sessions"} · ${dur(tTotal)}</div>
-          <div class="muted" style="font-size:14px">${Object.entries(w.byType).map(([k, b]) => `${esc(TTYPES[k] || k)}: ${b.n} × · ${dur(b.min)}`).join("<br>")}</div>
-          ${w.trainings.map(t => `<div class="row"><span>${esc(shortDate(t.date))} · ${esc(TTYPES[t.type] || t.type)}</span><span class="muted">${esc(t.start || "?")}–${esc(t.end || "…")}</span></div>`).join("")}` : none("No training logged.")}</div>
-      <div class="card"><div class="label">Sleep</div>
-        ${nights.length ? `<div class="muted" style="font-size:14px">Averages: phone down ${avgNight(nights.map(x => x.s.phone_down)) || "–"} · woke ${avgDay(nights.map(x => x.s.wake)) || "–"} · night ${dur(avg(wins))}</div>
-          ${nights.map(x => `<div class="row"><span>${esc(shortDate(x.d))}</span><span class="muted">${esc(x.s.phone_down || "?")} → ${esc(x.s.wake || "?")}${sleepWindow(x.s) != null ? " · " + dur(sleepWindow(x.s)) : ""}</span></div>`).join("")}` : none("No nights logged.")}
-        <div class="muted" style="font-size:13px;margin-top:6px">Each row is the night before that day.</div></div>
-      <div class="card"><div class="label">Day rating</div>
-        ${w.ratings.length ? `<div><strong>${avg(w.ratings).toFixed(1)}</strong> on average (${w.ratings.length} ${w.ratings.length === 1 ? "day" : "days"} rated)</div>
-          <div class="dots">${w.dates.map(d => { const r = (w.days[d] || {}).rating; return `<div><span class="dot r${r || 0}">${r || "·"}</span><span class="muted">${esc(shortDate(d).slice(0, 2))}</span></div>`; }).join("")}</div>` : none("No day rated.")}</div>
-      <div class="card"><div class="label">Supplements</div>
-        ${w.suppUse.length ? w.suppUse.map(x => `<div class="row"><span>${esc(x.s.name)}</span><span class="muted">${x.n} of ${w.elapsed} days</span></div>`).join("") : none("No supplements on the list.")}
-        ${w.weights.length ? `<div class="muted" style="font-size:14px;margin-top:8px">Weight: ${w.weights.map(x => `${esc(shortDate(x.d).slice(0, 3))} ${x.w} kg`).join(" · ")}</div>` : ""}</div>
-      <div class="card"><div class="label">English</div>${w.english ? reportHtml(w.english) : none("No English report for this week.")}</div>
-      <div class="card"><div class="label">Screen time</div>${none("Not built yet: needs a tracking app on the phone and the computer (a later stage).")}</div>
+      <div class="card"><div class="label">Training</div>${trainingHtml(w, true)}</div>
+      <div class="card"><div class="label">Sleep</div>${sleepHtml(w, true)}</div>
+      <div class="card"><div class="label">How the days were</div>
+        <div class="dots">${w.dates.map(d => { const r = (w.days[d] || {}).rating; return `<div><span class="dot${r ? " c" + r : ""}"></span><span class="muted">${esc(shortDate(d).slice(0, 2))}</span></div>`; }).join("")}</div></div>
+      <div class="card"><div class="label">Supplements</div>${suppHtml(w)}</div>
+      <div class="card"><div class="label">English</div>${english ? reportHtml(english) : none("No English report for this week.")}</div>
+      <div class="card"><div class="label">Screen time</div>${none("Not built yet.")}</div>`}
     </div>`;
+  const add = async () => {
+    const title = document.getElementById("ptitle").value.trim(); if (!title) return;
+    const date = document.getElementById("pday").value, time = document.getElementById("ptime").value || null;
+    try {
+      await updateJson("data/events.json", { events: [] }, d => { d.events = d.events || []; d.events.push({ id: `ev-${date}-${Math.random().toString(16).slice(2, 8)}`, date, time, title, note: null }); d.events.sort((a, b) => a.date.localeCompare(b.date)); }, `Plan: add ${title}`);
+      await pageWeek(monday);
+    } catch (e) { document.getElementById("pmsg").innerHTML = problem(e); }
+  };
+  document.getElementById("padd").onclick = add;
+  document.getElementById("ptitle").onkeydown = e => { if (e.key === "Enter") add(); };
+  view.querySelectorAll("[data-evdel]").forEach(b => b.onclick = async () => {
+    if (!confirmStep(b)) return;
+    try { await updateJson("data/events.json", { events: [] }, d => { d.events = (d.events || []).filter(x => x.id !== b.dataset.evdel); }, `Plan: remove ${b.dataset.evdel}`); await pageWeek(monday); }
+    catch (e) { document.getElementById("pmsg").innerHTML = problem(e); }
+  });
+}
+
+// ---------- monthly report (#/month) ----------
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const monthOf = ymd => ymd.slice(0, 7);
+const addMonths = (ym, n) => { let [y, m] = ym.split("-").map(Number); m += n; while (m > 12) { m -= 12; y++; } while (m < 1) { m += 12; y--; } return `${y}-${String(m).padStart(2, "0")}`; };
+const lastDay = ym => { const [y, m] = ym.split("-").map(Number); return `${ym}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0")}`; };
+const mmss = s => s == null ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+const parseMmss = t => { t = String(t || "").trim(); if (!t) return null; const p = t.split(":").map(Number); if (p.some(x => !isFinite(x))) return NaN; return p.length === 2 ? p[0] * 60 + p[1] : p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : NaN; };
+const parseNum = t => { t = String(t || "").trim().replace(",", "."); if (!t) return null; const v = parseFloat(t); return isFinite(v) ? v : NaN; };
+// a result as text, and a number to compare months (levels first, then seconds)
+function testValue(t, r) {
+  if (!r) return { txt: "–", score: null };
+  if (t.kind === "time") return { txt: mmss(r.seconds), score: r.seconds == null ? null : -r.seconds };
+  if (t.kind === "level") { const i = (t.levels || []).indexOf(r.level); return { txt: `${r.level || "?"}${r.seconds != null ? " · " + r.seconds + " s" : ""}`, score: i < 0 ? null : i * 10000 + (r.seconds || 0) }; }
+  return { txt: r.seconds != null ? `${r.seconds} s` : "–", score: r.seconds ?? null };
+}
+async function loadMonthly() {
+  let listing = [];
+  try { listing = await gh("data/monthly", true); } catch (e) { if (!String(e.message).startsWith("MISSING|")) throw e; }
+  const all = await Promise.all(listing.map(f => f.name).filter(n => /^\d{4}-\d{2}\.json$/.test(n)).map(async n => { try { return JSON.parse(await gh("data/monthly/" + n)); } catch (e) { return null; } }));
+  return Object.fromEntries(all.filter(Boolean).map(m => [m.month, m]));
+}
+async function pageMonth(arg) {
+  const today = logicalToday(), ym = /^\d{4}-\d{2}$/.test(arg || "") ? arg : monthOf(today), from = `${ym}-01`, to = lastDay(ym);
+  const [w, cfg, monthly] = await Promise.all([periodData(from, to), loadJson("config/training-tests.json", { tests: [] }), loadMonthly()]);
+  const tests = cfg.tests || [], me = monthly[ym] || { month: ym, weight_kg: null, tests: {} }, prev = monthly[addMonths(ym, -1)];
+  const [y, m] = ym.split("-").map(Number);
+  const lead = (new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 6) % 7;
+  const trained = new Set(w.trainings.map(t => t.date));
+  const cells = [...Array(lead).fill(`<div></div>`), ...w.dates.map(d => { const r = (w.days[d] || {}).rating;
+    return `<a class="cal${r ? " c" + r : ""}${d > today ? " fut" : ""}${d === today ? " now" : ""}" href="#/day/${d}" title="${esc(shortDate(d))}"><span>${+d.slice(8)}</span>${trained.has(d) ? `<i></i>` : ""}</a>`; })].join("");
+  const counts = [1, 2, 3, 4, 5].map(n => w.ratings.filter(r => r === n).length);
+  const months = Object.keys(monthly).sort().filter(k => k <= ym).slice(-6);
+  const delta = (t, a, b) => { const x = testValue(t, a).score, z = testValue(t, b).score; return x == null || z == null || x === z ? "" : z > x ? ` <span class="up">▲</span>` : ` <span class="down">▼</span>`; };
+  const weeks = w.elapsed / 7;
+  view.innerHTML = `<div class="label">Monthly report</div>
+    <div class="dayhead"><a class="btn sec" href="#/month/${addMonths(ym, -1)}" aria-label="Previous month">‹</a><h1>${MONTHS[m - 1]} ${y}</h1>${ym < monthOf(today) ? `<a class="btn sec" href="#/month/${addMonths(ym, 1)}" aria-label="Next month">›</a>` : ""}</div>
+    <div class="grid">
+      <div class="card"><div class="label">How the days were</div>
+        <div class="calgrid">${["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(x => `<b>${x}</b>`).join("")}${cells}</div>
+        <div class="muted" style="font-size:13px;margin-top:8px">A dot marks a training day. Tap a day to open its log.</div>
+        <div class="dist">${counts.map((c, i) => `<div><span class="dot c${i + 1}"></span><span>${c}</span></div>`).join("")}</div></div>
+      <div class="card"><div class="label">Training</div>${trainingHtml(w, false)}${w.trainings.length && weeks ? `<div class="muted" style="font-size:14px">About ${(w.trainings.length / weeks).toFixed(1)} sessions a week.</div>` : ""}</div>
+      <div class="card"><div class="label">Sleep</div>${sleepHtml(w, false)}</div>
+      <div class="card"><div class="label">Plan</div>${w.planned.length ? `<div><strong>${w.doneN}</strong> of ${w.planned.length} planned items done${w.planned.length ? ` (${Math.round(100 * w.doneN / w.planned.length)}%)` : ""}</div>` : none("Nothing was planned.")}</div>
+      <div class="card"><div class="label">Projects</div>${w.proj.length ? w.proj.map(({ p, plan, done }) => `<div class="row" style="display:block"><a href="#/projects/${esc(p.id)}">${esc(p.name)}</a> <span class="muted">${done.length} ${done.length === 1 ? "step" : "steps"} this month · ${Math.round(100 * plan.filter(s => s.done).length / plan.length)}% overall</span>${done.length ? `<ul style="margin:6px 0 0 18px;padding:0">${done.map(s => `<li>${esc(s.text)}</li>`).join("")}</ul>` : ""}</div>`).join("") : none("No project has a plan yet.")}</div>
+      <div class="card"><div class="label">Supplements</div>${suppHtml(w)}</div>
+      <div class="card"><div class="label">Monthly measurements</div>
+        <div class="field"><span>Weight (kg)</span><input type="text" class="num" id="mw" inputmode="decimal" value="${me.weight_kg ?? ""}"></div>
+        ${prev && prev.weight_kg ? `<div class="muted" style="font-size:13px">Last month: ${prev.weight_kg} kg</div>` : ""}
+        ${tests.map(t => { const r = (me.tests || {})[t.id] || {};
+          return `<div class="test"><div><strong>${esc(t.name)}</strong> <span class="muted" style="font-size:13px">last month: ${esc(testValue(t, prev && prev.tests && prev.tests[t.id]).txt)}</span></div><div class="muted" style="font-size:13px">${esc(t.how)}</div>
+            <div class="addrow">${t.kind === "level" ? `<select data-tl="${esc(t.id)}"><option value="">level</option>${t.levels.map(l => `<option${r.level === l ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>` : ""}
+            <input type="text" class="num" data-tv="${esc(t.id)}" inputmode="${t.kind === "time" ? "text" : "numeric"}" placeholder="${t.kind === "time" ? "mm:ss" : "seconds"}" value="${esc(t.kind === "time" ? mmss(r.seconds) : r.seconds ?? "")}"></div></div>`; }).join("")}
+        <p style="margin:12px 0 0"><button id="msave">Save measurements</button></p><div id="mmsg"></div></div>
+      <div class="card"><div class="label">Progress over months</div>${months.length ? `<div style="overflow-x:auto"><table class="prog"><tr><th></th>${months.map(k => `<th>${MONTHS[+k.slice(5) - 1].slice(0, 3)}</th>`).join("")}</tr>
+        <tr><td>Weight</td>${months.map(k => `<td>${monthly[k].weight_kg ?? "–"}</td>`).join("")}</tr>
+        ${tests.map(t => `<tr><td>${esc(t.name)}</td>${months.map((k, i) => { const r = (monthly[k].tests || {})[t.id]; return `<td>${esc(testValue(t, r).txt)}${i ? delta(t, (monthly[months[i - 1]].tests || {})[t.id], r) : ""}</td>`; }).join("")}</tr>`).join("")}</table></div>` : none("No measurements saved yet.")}</div>
+      <div class="card"><div class="label">Earnings</div>${none("Not built yet: waits for the tutoring schedule.")}</div>
+    </div>`;
+  document.getElementById("msave").onclick = async () => {
+    const msg = document.getElementById("mmsg"), out = { weight_kg: parseNum(document.getElementById("mw").value), tests: {} };
+    if (Number.isNaN(out.weight_kg)) { msg.innerHTML = `<div class="notice err">Weight must be a number.</div>`; return; }
+    for (const t of tests) {
+      const raw = view.querySelector(`[data-tv="${t.id}"]`).value, lv = t.kind === "level" ? view.querySelector(`[data-tl="${t.id}"]`).value : null;
+      const s = t.kind === "time" ? parseMmss(raw) : parseNum(raw);
+      if (Number.isNaN(s)) { msg.innerHTML = `<div class="notice err">${esc(t.name)}: write ${t.kind === "time" ? "minutes:seconds, e.g. 24:35" : "a number of seconds"}.</div>`; return; }
+      if (s != null || lv) out.tests[t.id] = t.kind === "level" ? { level: lv || null, seconds: s } : { seconds: s };
+    }
+    try { await updateJson(`data/monthly/${ym}.json`, { month: ym, weight_kg: null, tests: {} }, d => { d.month = ym; d.weight_kg = out.weight_kg; d.tests = out.tests; d.updated = new Date().toISOString(); }, `Monthly measurements ${ym}`); await pageMonth(ym); document.getElementById("mmsg").innerHTML = `<div class="notice">Saved.</div>`; }
+    catch (e) { msg.innerHTML = problem(e); }
+  };
 }
 
 function pageSettings() {
@@ -656,6 +751,7 @@ async function route() {
     else if (parts[0] === "projects") await pageProjects();
     else if (parts[0] === "day") await pageDay(parts[1]);
     else if (parts[0] === "week") await pageWeek(parts[1]);
+    else if (parts[0] === "month") await pageMonth(parts[1]);
     else if (parts[0] === "notebook") await pageNotebook();
     else if (parts[0] === "manual" && parts[1]) await pageManualArea(parts[1], parts[2]);
     else if (parts[0] === "manual") await pageManualOverview();

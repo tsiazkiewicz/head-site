@@ -102,8 +102,27 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--primary); 
 .dots { display: flex; gap: 10px; margin-top: 10px; }
 .dots > div { display: flex; flex-direction: column; align-items: center; font-size: 12px; gap: 2px; }
 .dot { width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 14px; background: var(--variant); color: var(--text2); }
-.dot.r1, .dot.r2 { background: var(--error-c); color: var(--error); }
-.dot.r3 { background: var(--secondary-c); color: var(--secondary); }
-.dot.r4, .dot.r5 { background: var(--primary-c); color: var(--primary); }
 .pname { color: var(--text); text-decoration: none; }
 .pname:hover strong { text-decoration: underline; }
+/* day colours: a 5-step colormap from bad (1) to good (5) */
+:root { --c1: #B3261E; --c2: #E07B39; --c3: #E9C46A; --c4: #8DB580; --c5: #2F5D50; }
+@media (prefers-color-scheme: dark) { :root { --c1: #E0625A; --c2: #E8925A; --c3: #E9C46A; --c4: #9CC58E; --c5: #4F9C84; } }
+.c1 { background: var(--c1) !important; } .c2 { background: var(--c2) !important; } .c3 { background: var(--c3) !important; } .c4 { background: var(--c4) !important; } .c5 { background: var(--c5) !important; }
+button.sw { width: 46px; height: 46px; min-width: 0; padding: 0; border-radius: 50%; border: 3px solid transparent; outline: 2px solid transparent; }
+button.sw.on { border-color: var(--surface); outline-color: var(--text); }
+.calgrid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; margin-top: 6px; }
+.calgrid b { font-weight: 400; font-size: 12px; color: var(--text2); text-align: center; }
+.cal { position: relative; aspect-ratio: 1; border-radius: 9px; background: var(--variant); color: var(--text); text-decoration: none; font-size: 13px; display: flex; align-items: flex-start; justify-content: flex-start; padding: 4px 6px; }
+.cal.c1, .cal.c5 { color: #fff; }
+.cal.fut { opacity: .45; }
+.cal.now { box-shadow: inset 0 0 0 2px var(--text); }
+.cal i { position: absolute; right: 6px; bottom: 6px; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.dist { display: flex; gap: 14px; margin-top: 12px; font-size: 14px; }
+.dist > div { display: flex; align-items: center; gap: 6px; }
+.dist .dot { width: 16px; height: 16px; }
+.test { padding: 10px 0; border-top: 1px solid var(--divider); }
+.test .addrow { margin-top: 6px; }
+table.prog { border-collapse: collapse; font-size: 14px; width: 100%; }
+table.prog th, table.prog td { padding: 6px 8px; border-top: 1px solid var(--divider); text-align: left; white-space: nowrap; }
+table.prog th { font-weight: 400; color: var(--secondary); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.up { color: var(--primary); font-size: 11px; } .down { color: var(--error); font-size: 11px; }
