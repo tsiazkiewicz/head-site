@@ -11,20 +11,66 @@ const short = (s, n) => s.length > n ? s.slice(0, n - 1) + "…" : s;
 function getToken() { try { return localStorage.getItem("head.token") || ""; } catch (e) { return ""; } }
 function setToken(t) { try { t ? localStorage.setItem("head.token", t) : localStorage.removeItem("head.token"); } catch (e) { } }
 
-async function gh(path, asJson) {
+// ---------- reading head-data fast ----------
+// One request lists every file of the repository with its content hash (git tree). File contents are kept in
+// localStorage under their hash, which never changes for the same content, so a page only downloads the files
+// that changed since the last visit. The tree is refreshed at most every 20 seconds and patched after each write.
+const TREE_TTL = 20000, BLOB = "head.blob.";
+let tree = null, treeAt = 0, treeLoading = null;
+async function ghFetch(url, accept) {
   const token = getToken();
   if (!token) throw new Error("NO_TOKEN");
-  const r = await fetch(`https://api.github.com/repos/${OWNER}/${DATA_REPO}/contents/${path}`, {
-    cache: "no-store",
-    headers: { Authorization: `Bearer ${token}`, Accept: asJson ? "application/vnd.github+json" : "application/vnd.github.raw+json" }
-  });
+  const r = await fetch(`https://api.github.com/repos/${OWNER}/${DATA_REPO}/${url}`, { cache: "no-store", headers: { Authorization: `Bearer ${token}`, Accept: accept } });
   if (!r.ok) {
     let detail = ""; try { detail = (await r.json()).message || ""; } catch (e) { }
     if (r.status === 401 || r.status === 403) throw new Error(`BAD_TOKEN|${r.status}|${detail}`);
-    if (r.status === 404) throw new Error(`MISSING|${path}|${detail}`);
+    if (r.status === 404) throw new Error(`MISSING|${url}|${detail}`);
     throw new Error(`HTTP|${r.status}|${detail}`);
   }
-  return asJson ? r.json() : r.text();
+  return r;
+}
+async function loadTree(force) {
+  if (!force && tree && Date.now() - treeAt < TREE_TTL) return tree;
+  if (treeLoading) return treeLoading;
+  treeLoading = (async () => {
+    const t = await (await ghFetch("git/trees/HEAD?recursive=1", "application/vnd.github+json")).json();
+    const map = {}; (t.tree || []).forEach(e => { map[e.path] = { sha: e.sha, type: e.type }; });
+    tree = map; treeAt = Date.now();
+    pruneBlobs(map);
+    return map;
+  })();
+  try { return await treeLoading; } finally { treeLoading = null; }
+}
+function blobGet(sha) { try { return localStorage.getItem(BLOB + sha); } catch (e) { return null; } }
+function blobPut(sha, text) {
+  try { localStorage.setItem(BLOB + sha, text); }
+  catch (e) { try { Object.keys(localStorage).filter(k => k.startsWith(BLOB)).forEach(k => localStorage.removeItem(k)); localStorage.setItem(BLOB + sha, text); } catch (e2) { } }
+}
+// drop cached contents that no file uses any more (at most once an hour)
+function pruneBlobs(map) {
+  try {
+    if (Date.now() - (+localStorage.getItem("head.pruned") || 0) < 3600000) return;
+    const live = new Set(Object.values(map).map(e => e.sha));
+    Object.keys(localStorage).filter(k => k.startsWith(BLOB) && !live.has(k.slice(BLOB.length))).forEach(k => localStorage.removeItem(k));
+    localStorage.setItem("head.pruned", String(Date.now()));
+  } catch (e) { }
+}
+// after a write, the new content is known: no need to download it again
+function treeNote(path, sha, text) { if (tree && sha) tree[path] = { sha, type: "blob" }; if (sha && text != null) blobPut(sha, text); }
+async function gh(path, asJson) {
+  const t = await loadTree();
+  const e = t[path];
+  if (asJson && e && e.type === "tree") {
+    const pre = path.replace(/\/$/, "") + "/";
+    return Object.keys(t).filter(p => p.startsWith(pre) && !p.slice(pre.length).includes("/")).map(p => ({ name: p.slice(pre.length), path: p, sha: t[p].sha, type: t[p].type === "tree" ? "dir" : "file" }));
+  }
+  if (asJson) return (await ghFetch(`contents/${path}`, "application/vnd.github+json")).json();   // metadata with sha, for writes
+  if (!e || e.type !== "blob") throw new Error(`MISSING|${path}|`);
+  const hit = blobGet(e.sha);
+  if (hit != null) return hit;
+  const text = await (await ghFetch(`git/blobs/${e.sha}`, "application/vnd.github.raw+json")).text();
+  blobPut(e.sha, text);
+  return text;
 }
 // Write calls (notebook). Need a token with Contents: read and write, and Actions: read and write for the button.
 async function ghApi(url, opts) {
@@ -42,7 +88,9 @@ async function ghApi(url, opts) {
 }
 const b64 = str => { const bytes = new TextEncoder().encode(str); let bin = ""; bytes.forEach(b => bin += String.fromCharCode(b)); return btoa(bin); };
 async function putFile(path, text, message) {
-  return ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, content: b64(text) }) });
+  const r = await ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, content: b64(text) }) });
+  if (r && r.content) treeNote(path, r.content.sha, text);
+  return r;
 }
 async function loadRegistry() {
   const [areasTxt, listing] = await Promise.all([gh("registry/areas.json"), gh("registry/features", true)]);
@@ -404,13 +452,18 @@ async function pageNotebook() {
 // ---------- read-modify-write of JSON files in head-data ----------
 const unb64 = s => new TextDecoder().decode(Uint8Array.from(atob(String(s).replace(/\s/g, "")), c => c.charCodeAt(0)));
 async function readJson(path, fallback) {
-  try { const m = await gh(path, true); return { data: JSON.parse(unb64(m.content)), sha: m.sha }; }
+  try {
+    const t = await loadTree();
+    if (!t[path]) return { data: JSON.parse(JSON.stringify(fallback)), sha: null };
+    const m = await gh(path, true); return { data: JSON.parse(unb64(m.content)), sha: m.sha }; }
   catch (e) { if (String(e.message).startsWith("MISSING|")) return { data: JSON.parse(JSON.stringify(fallback)), sha: null }; throw e; }
 }
 async function writeJson(path, data, sha, message) {
-  const body = { message, content: b64(JSON.stringify(data, null, 2) + "\n") };
+  const text = JSON.stringify(data, null, 2) + "\n", body = { message, content: b64(text) };
   if (sha) body.sha = sha;
-  return ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (r && r.content) treeNote(path, r.content.sha, text);
+  return r;
 }
 // Reads the newest version, applies change(data), writes it back; one retry when someone else wrote in between.
 async function updateJson(path, fallback, change, message) {
@@ -418,7 +471,7 @@ async function updateJson(path, fallback, change, message) {
     const { data, sha } = await readJson(path, fallback);
     change(data);
     try { await writeJson(path, data, sha, message); return data; }
-    catch (e) { if (i === 0 && /^HTTP\|(409|422)/.test(String(e.message))) continue; throw e; }
+    catch (e) { if (i === 0 && /^HTTP\|(409|422)/.test(String(e.message))) { await loadTree(true); continue; } throw e; }
   }
 }
 const newId = p => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
@@ -511,7 +564,7 @@ async function pageDay(dateArg) {
     try {
       let r;
       try { r = await writeJson(path, day, sha, `Day log ${date}`); }
-      catch (e) { if (!/^HTTP\|(409|422)/.test(String(e.message))) throw e; sha = (await readJson(path, null)).sha; r = await writeJson(path, day, sha, `Day log ${date}`); }
+      catch (e) { if (!/^HTTP\|(409|422)/.test(String(e.message))) throw e; await loadTree(true); sha = (await readJson(path, null)).sha; r = await writeJson(path, day, sha, `Day log ${date}`); }
       sha = r.content.sha; dirty = false; b.textContent = "Saved"; msg.textContent = "";
     } catch (e) { b.disabled = false; b.textContent = "Save"; msg.innerHTML = problem(e); }
   };
