@@ -29,17 +29,32 @@ async function ghFetch(url, accept) {
   }
   return r;
 }
-async function loadTree(force) {
-  if (!force && tree && Date.now() - treeAt < TREE_TTL) return tree;
+// The last tree is kept in localStorage, so pages render at once from it; a fresher tree is fetched in the
+// background (at most every 20 s) and the page is redrawn only if something changed.
+let treeRoot = null;
+try { const s = JSON.parse(localStorage.getItem("head.tree") || "null"); if (s && s.map) { tree = s.map; treeRoot = s.root; treeAt = 0; } } catch (e) { }
+async function fetchTree() {
   if (treeLoading) return treeLoading;
   treeLoading = (async () => {
     const t = await (await ghFetch("git/trees/HEAD?recursive=1", "application/vnd.github+json")).json();
     const map = {}; (t.tree || []).forEach(e => { map[e.path] = { sha: e.sha, type: e.type }; });
-    tree = map; treeAt = Date.now();
+    const changed = t.sha !== treeRoot;
+    tree = map; treeRoot = t.sha; treeAt = Date.now();
+    try { localStorage.setItem("head.tree", JSON.stringify({ root: t.sha, map })); } catch (e) { }
     pruneBlobs(map);
-    return map;
+    return { map, changed };
   })();
   try { return await treeLoading; } finally { treeLoading = null; }
+}
+async function loadTree(force) {
+  if (force || !tree) return (await fetchTree()).map;
+  if (Date.now() - treeAt > TREE_TTL) fetchTree().then(r => { if (r.changed) remoteChanged(); }).catch(() => { });
+  return tree;
+}
+// someone (the nightly jobs, another device) changed head-data: redraw the page unless you are in the middle of something
+function remoteChanged() {
+  if (queue.length || window.headDirty || document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
+  route(true);
 }
 function blobGet(sha) { try { return localStorage.getItem(BLOB + sha); } catch (e) { return null; } }
 function blobPut(sha, text) {
@@ -58,13 +73,19 @@ function pruneBlobs(map) {
 // after a write, the new content is known: no need to download it again
 function treeNote(path, sha, text) { if (tree && sha) tree[path] = { sha, type: "blob" }; if (sha && text != null) blobPut(sha, text); }
 async function gh(path, asJson) {
+  if (!asJson && pending[path] != null) return pending[path];
   const t = await loadTree();
   const e = t[path];
   if (asJson && e && e.type === "tree") {
     const pre = path.replace(/\/$/, "") + "/";
-    return Object.keys(t).filter(p => p.startsWith(pre) && !p.slice(pre.length).includes("/")).map(p => ({ name: p.slice(pre.length), path: p, sha: t[p].sha, type: t[p].type === "tree" ? "dir" : "file" }));
+    const paths = new Set([...Object.keys(t), ...Object.keys(pending)]);
+    return [...paths].filter(p => p.startsWith(pre) && !p.slice(pre.length).includes("/")).map(p => ({ name: p.slice(pre.length), path: p, sha: (t[p] || {}).sha, type: (t[p] || {}).type === "tree" ? "dir" : "file" }));
   }
-  if (asJson) return (await ghFetch(`contents/${path}`, "application/vnd.github+json")).json();   // metadata with sha, for writes
+  if (asJson) {
+    const pre = path.replace(/\/$/, "") + "/", local = Object.keys(pending).filter(p => p.startsWith(pre) && !p.slice(pre.length).includes("/"));
+    if (local.length) return local.map(p => ({ name: p.slice(pre.length), path: p, type: "file" }));
+    throw new Error(`MISSING|${path}|`);
+  }
   if (!e || e.type !== "blob") throw new Error(`MISSING|${path}|`);
   const hit = blobGet(e.sha);
   if (hit != null) return hit;
@@ -451,29 +472,77 @@ async function pageNotebook() {
 
 // ---------- read-modify-write of JSON files in head-data ----------
 const unb64 = s => new TextDecoder().decode(Uint8Array.from(atob(String(s).replace(/\s/g, "")), c => c.charCodeAt(0)));
+// ---------- writes: shown at once, sent to GitHub in the background ----------
+// updateJson applies the change to the local copy, so the page can redraw immediately, and queues it. The queue
+// sends one change at a time: it reads the newest version from GitHub, applies the same change to it (so edits
+// made elsewhere are kept) and writes it. Unsent changes survive closing the app (outbox in localStorage).
+const pending = {}, queue = [];
+let flushing = false;
+const clone = x => JSON.parse(JSON.stringify(x));
+try { JSON.parse(localStorage.getItem("head.outbox") || "[]").forEach(q => { queue.push(q); pending[q.path] = q.text; }); } catch (e) { }
+function saveOutbox() { try { localStorage.setItem("head.outbox", JSON.stringify(queue.map(q => ({ path: q.path, text: q.text, message: q.message, fallback: q.fallback })))); } catch (e) { } }
 async function readJson(path, fallback) {
-  try {
-    const t = await loadTree();
-    if (!t[path]) return { data: JSON.parse(JSON.stringify(fallback)), sha: null };
-    const m = await gh(path, true); return { data: JSON.parse(unb64(m.content)), sha: m.sha }; }
-  catch (e) { if (String(e.message).startsWith("MISSING|")) return { data: JSON.parse(JSON.stringify(fallback)), sha: null }; throw e; }
+  try { return { data: JSON.parse(await gh(path)), sha: null }; }
+  catch (e) { if (String(e.message).startsWith("MISSING|")) return { data: clone(fallback), sha: null }; throw e; }
 }
-async function writeJson(path, data, sha, message) {
-  const text = JSON.stringify(data, null, 2) + "\n", body = { message, content: b64(text) };
+async function updateJson(path, fallback, change, message) {
+  const { data } = await readJson(path, fallback);
+  change(data);
+  const text = JSON.stringify(data, null, 2) + "\n";
+  pending[path] = text;
+  queue.push({ path, fallback, change, message, text });
+  saveOutbox(); syncState(); flush();
+  return data;
+}
+async function putText(path, text, sha, message) {
+  const body = { message, content: b64(text) };
   if (sha) body.sha = sha;
   const r = await ghApi(`contents/${path}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (r && r.content) treeNote(path, r.content.sha, text);
-  return r;
 }
-// Reads the newest version, applies change(data), writes it back; one retry when someone else wrote in between.
-async function updateJson(path, fallback, change, message) {
-  for (let i = 0; i < 2; i++) {
-    const { data, sha } = await readJson(path, fallback);
-    change(data);
-    try { await writeJson(path, data, sha, message); return data; }
-    catch (e) { if (i === 0 && /^HTTP\|(409|422)/.test(String(e.message))) { await loadTree(true); continue; } throw e; }
+async function sendOne(q) {
+  for (let i = 0; i < 3; i++) {
+    let data = clone(q.fallback ?? {}), sha = null;
+    try { const m = await (await ghFetch(`contents/${q.path}`, "application/vnd.github+json")).json(); data = JSON.parse(unb64(m.content)); sha = m.sha; }
+    catch (e) { if (!String(e.message).startsWith("MISSING|")) throw e; }
+    // after a restart the change itself is gone: the saved text is written as it is
+    const text = q.change ? (q.change(data), JSON.stringify(data, null, 2) + "\n") : q.text;
+    try { await putText(q.path, text, sha, q.message); return; }
+    catch (e) { if (!/^HTTP\|(409|422)/.test(String(e.message))) throw e; }
   }
+  throw new Error("HTTP|409|the file kept changing");
 }
+async function flush() {
+  if (flushing) return;
+  flushing = true;
+  try {
+    while (queue.length) {
+      const q = queue[0];
+      try { await sendOne(q); }
+      catch (e) {
+        const m = String(e.message), offline = !/^(BAD_TOKEN|NO_WRITE|NO_TOKEN|HTTP\|4)/.test(m);
+        if (offline && (q.tries = (q.tries || 0) + 1) < 6) { syncState("retry"); await new Promise(r => setTimeout(r, 3000 * q.tries)); continue; }
+        queue.shift(); if (!queue.some(x => x.path === q.path)) delete pending[q.path]; saveOutbox();
+        toast(`Not saved: ${q.message}. ${m.split("|").slice(1).join(" ")}`); route(true);
+        continue;
+      }
+      queue.shift();
+      if (!queue.some(x => x.path === q.path)) delete pending[q.path];
+      saveOutbox();
+    }
+  } finally { flushing = false; syncState(); }
+}
+function syncState(mode) {
+  const el = document.getElementById("sync"); if (!el) return;
+  el.className = "sync" + (queue.length ? (mode === "retry" ? " retry" : " busy") : "");
+  el.title = queue.length ? (mode === "retry" ? "Offline: changes will be sent when the connection is back" : "Saving…") : "All saved";
+}
+function toast(msg) {
+  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg; document.body.appendChild(t);
+  setTimeout(() => t.remove(), 6000);
+}
+window.addEventListener("online", () => flush());
+setTimeout(flush, 500);
 const newId = p => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 function nowHM() { return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date()); }
 const hm2m = t => { if (!t) return null; const [h, m] = t.split(":").map(Number); return h * 60 + m; };
@@ -525,8 +594,7 @@ const swatches = (cur, attr) => `<div class="rating">${[1, 2, 3, 4, 5].map(n => 
 async function pageDay(dateArg) {
   const today = logicalToday(), date = /^\d{4}-\d{2}-\d{2}$/.test(dateArg || "") ? dateArg : today;
   const path = `data/daily/${date}.json`;
-  const [{ data: day0, sha: sha0 }, { data: supp }] = await Promise.all([readJson(path, null), readJson("data/supplements.json", SUPP_FALLBACK)]);
-  let sha = sha0;
+  const [{ data: day0 }, { data: supp }] = await Promise.all([readJson(path, null), readJson("data/supplements.json", SUPP_FALLBACK)]);
   const day = day0 || { date, wake: null, rating: null, supplements: [], trainings: [], phone_off: null };
   day.supplements = day.supplements || []; day.trainings = day.trainings || [];
   let dirty = false, editList = false;
@@ -556,17 +624,13 @@ async function pageDay(dateArg) {
       <div class="savebar"><button id="save"${dirty ? "" : " disabled"}>${dirty ? "Save" : "Saved"}</button><span id="dmsg" class="muted"></span></div>`;
     bind();
   };
-  const mark = () => { dirty = true; const b = document.getElementById("save"); b.disabled = false; b.textContent = "Save"; };
+  const mark = () => { dirty = true; window.headDirty = true; const b = document.getElementById("save"); b.disabled = false; b.textContent = "Save"; };
   const save = async () => {
-    const b = document.getElementById("save"), msg = document.getElementById("dmsg");
-    b.disabled = true; b.textContent = "Saving…";
     day.updated = new Date().toISOString();
-    try {
-      let r;
-      try { r = await writeJson(path, day, sha, `Day log ${date}`); }
-      catch (e) { if (!/^HTTP\|(409|422)/.test(String(e.message))) throw e; await loadTree(true); sha = (await readJson(path, null)).sha; r = await writeJson(path, day, sha, `Day log ${date}`); }
-      sha = r.content.sha; dirty = false; b.textContent = "Saved"; msg.textContent = "";
-    } catch (e) { b.disabled = false; b.textContent = "Save"; msg.innerHTML = problem(e); }
+    const snap = clone(day);
+    await updateJson(path, {}, d => { Object.keys(d).forEach(k => delete d[k]); Object.assign(d, clone(snap)); }, `Day log ${date}`);
+    dirty = false; window.headDirty = false;
+    const b = document.getElementById("save"); if (b) { b.disabled = true; b.textContent = "Saved"; }
   };
   const bind = () => {
     const $ = id => document.getElementById(id);
@@ -582,10 +646,11 @@ async function pageDay(dateArg) {
     $("sedit").onclick = () => { editList = !editList; draw(); if (dirty) mark(); };
     if ($("sadd")) $("sadd").onclick = async () => {
       const name = $("sname").value.trim(); if (!name) return;
+      const sid = newId("sup");
       try {
         const d = await updateJson("data/supplements.json", SUPP_FALLBACK, d => {
           const ex = d.supplements.find(s => s.name.toLowerCase() === name.toLowerCase());
-          if (ex) ex.active = true; else d.supplements.push({ id: newId("sup"), name, active: true });
+          if (ex) ex.active = true; else d.supplements.push({ id: sid, name, active: true });
         }, `Supplements: add ${name}`);
         allSupp.splice(0, allSupp.length, ...d.supplements); draw(); if (dirty) mark();
       } catch (e) { document.getElementById("dmsg").innerHTML = problem(e); }
@@ -625,7 +690,7 @@ async function pageProject(id) {
   };
   view.querySelectorAll("[data-step]").forEach(c => c.onchange = () => change(q => { const s = q.plan.find(x => x.id === c.dataset.step); if (s) s.done = c.checked ? todayWarsaw() : null; }, `Project ${id}: step ${c.checked ? "done" : "reopened"}`));
   view.querySelectorAll("[data-sdel]").forEach(b => b.onclick = () => { if (confirmStep(b)) change(q => { q.plan = q.plan.filter(x => x.id !== b.dataset.sdel); }, `Project ${id}: step removed`); });
-  const add = () => { const t = document.getElementById("pstep").value.trim(); if (t) change(q => q.plan.push({ id: newId("st"), text: t, done: null }), `Project ${id}: step added`); };
+  const add = () => { const t = document.getElementById("pstep").value.trim(), sid = newId("st"); if (t) change(q => q.plan.push({ id: sid, text: t, done: null }), `Project ${id}: step added`); };
   document.getElementById("padd").onclick = add;
   document.getElementById("pstep").onkeydown = e => { if (e.key === "Enter") add(); };
 }
@@ -748,15 +813,17 @@ async function pageTutoring() {
   $("sadd").onclick = async () => {
     const name = $("sn").value.trim(), price = parseNum($("sp").value), t = $("st").value, min = parseInt($("sm").value, 10), from = $("sf").value || today;
     if (!name || !(price >= 0) || Number.isNaN(price)) { $("smsg").innerHTML = `<div class="notice err">Write the name and the price.</div>`; return; }
+    const stu = { id: newId("stu"), name, active: true, prices: [{ from, amount: price }], slots: t ? [{ id: newId("sl"), weekday: +$("sw").value, time: t, minutes: min || 60, from, to: null }] : [] };
     try {
-      await updateJson("data/tutoring.json", TUT_FALLBACK, d => { d.students = d.students || []; d.students.push({ id: newId("stu"), name, active: true, prices: [{ from, amount: price }], slots: t ? [{ id: newId("sl"), weekday: +$("sw").value, time: t, minutes: min || 60, from, to: null }] : [] }); }, `Tutoring: add ${name}`);
+      await updateJson("data/tutoring.json", TUT_FALLBACK, d => { d.students = d.students || []; if (!d.students.some(x => x.id === stu.id)) d.students.push(clone(stu)); }, `Tutoring: add ${name}`);
       await pageTutoring();
     } catch (e) { $("smsg").innerHTML = problem(e); }
   };
   if ($("xadd")) $("xadd").onclick = async () => {
     const s = $("xs").value, d = $("xd").value, t = $("xt").value, m = parseInt($("xm").value, 10) || 60;
     if (!s || !d) return;
-    try { await updateJson("data/tutoring.json", TUT_FALLBACK, x => { x.extra = x.extra || []; x.extra.push({ id: newId("ex"), student: s, date: d, time: t || null, minutes: m, amount: null }); }, `Tutoring: one-off lesson ${d}`); await pageTutoring(); }
+    const ex = { id: newId("ex"), student: s, date: d, time: t || null, minutes: m, amount: null };
+    try { await updateJson("data/tutoring.json", TUT_FALLBACK, x => { x.extra = x.extra || []; if (!x.extra.some(y => y.id === ex.id)) x.extra.push(clone(ex)); }, `Tutoring: one-off lesson ${d}`); await pageTutoring(); }
     catch (e) { $("xmsg").innerHTML = problem(e); }
   };
 }
@@ -783,7 +850,7 @@ async function pageStudent(id) {
   const $ = x => document.getElementById(x);
   const change = async (fn, msg) => { try { await updateJson("data/tutoring.json", TUT_FALLBACK, d => { const s = d.students.find(x => x.id === id); if (s) fn(s); }, msg); await pageStudent(id); } catch (e) { $("pmsg").innerHTML = problem(e); } };
   $("npadd").onclick = () => { const v = parseNum($("np").value), f = $("npf").value || today; if (v >= 0 && !Number.isNaN(v)) change(s => { s.prices = (s.prices || []).filter(p => p.from !== f); s.prices.push({ from: f, amount: v }); }, `Tutoring: ${st.name} price ${v} from ${f}`); };
-  $("aadd").onclick = () => { const t = $("at").value; if (t) change(s => { s.slots = s.slots || []; s.slots.push({ id: newId("sl"), weekday: +$("aw").value, time: t, minutes: parseInt($("am").value, 10) || 60, from: $("af").value || today, to: null }); s.active = true; }, `Tutoring: ${st.name} new weekly lesson`); };
+  $("aadd").onclick = () => { const t = $("at").value, slid = newId("sl"); if (t) change(s => { s.slots = s.slots || []; if (s.slots.some(x => x.id === slid)) return; s.slots.push({ id: slid, weekday: +$("aw").value, time: t, minutes: parseInt($("am").value, 10) || 60, from: $("af").value || today, to: null }); s.active = true; }, `Tutoring: ${st.name} new weekly lesson`); };
   view.querySelectorAll("[data-end]").forEach(b => b.onclick = () => { if (confirmStep(b)) change(s => { const sl = s.slots.find(x => x.id === b.dataset.end); if (sl) sl.to = today; }, `Tutoring: ${st.name} weekly lesson ended`); });
   $("act").onclick = () => change(s => { if (s.active === false) s.active = true; else { s.active = false; (s.slots || []).forEach(sl => { if (!sl.to) sl.to = today; }); } }, `Tutoring: ${st.name} ${st.active === false ? "active" : "former"}`);
 }
@@ -841,7 +908,7 @@ async function pageFinance(arg) {
         <div class="muted" style="font-size:13px;margin-top:6px">Settled once a year in PIT-36 (unregistered activity). Check the final figures before filing.</div></div>
     </div>`;
   const $ = x => document.getElementById(x);
-  const add = async (path, entry, msgId, message) => { try { await updateJson(path, { entries: [] }, d => { d.entries = d.entries || []; d.entries.push(entry); d.entries.sort((a, b) => a.date.localeCompare(b.date)); }, message); await pageFinance(q); } catch (e) { $(msgId).innerHTML = problem(e); } };
+  const add = async (path, entry, msgId, message) => { try { await updateJson(path, { entries: [] }, d => { d.entries = d.entries || []; if (d.entries.some(x => x.id === entry.id)) return; d.entries.push(clone(entry)); d.entries.sort((a, b) => a.date.localeCompare(b.date)); }, message); await pageFinance(q); } catch (e) { $(msgId).innerHTML = problem(e); } };
   const del = async (path, id, msgId) => { try { await updateJson(path, { entries: [] }, d => { d.entries = (d.entries || []).filter(x => x.id !== id); }, `Finance: remove ${id}`); await pageFinance(q); } catch (e) { $(msgId).innerHTML = problem(e); } };
   $("padd").onclick = () => {
     const amount = parseNum($("pa").value), stu = $("ps").value, src = $("po").value.trim();
@@ -954,7 +1021,8 @@ async function pageWeek(arg) {
     const title = document.getElementById("ptitle").value.trim(); if (!title) return;
     const date = document.getElementById("pday").value, time = document.getElementById("ptime").value || null;
     try {
-      await updateJson("data/events.json", { events: [] }, d => { d.events = d.events || []; d.events.push({ id: `ev-${date}-${Math.random().toString(16).slice(2, 8)}`, date, time, title, note: null }); d.events.sort((a, b) => a.date.localeCompare(b.date)); }, `Plan: add ${title}`);
+      const evid = `ev-${date}-${Math.random().toString(16).slice(2, 8)}`;
+      await updateJson("data/events.json", { events: [] }, d => { d.events = d.events || []; if (!d.events.some(x => x.id === evid)) d.events.push({ id: evid, date, time, title, note: null }); d.events.sort((a, b) => a.date.localeCompare(b.date)); }, `Plan: add ${title}`);
       await pageWeek(monday);
     } catch (e) { document.getElementById("pmsg").innerHTML = problem(e); }
   };
@@ -1090,7 +1158,7 @@ const MORE = ["notebook", "projects", "tutoring", "finance", "manual", "settings
 function pageMore() {
   view.innerHTML = `<div class="card list">${[["notebook", "Notebook", "Notes for the agenda"], ["projects", "Projects", "Plans and progress"], ["tutoring", "Tutoring", "Students and lessons"], ["finance", "Finance", "Sales record, payments, limit"], ["manual", "Manual", "How everything works"], ["settings", "Settings", "Token and phone app"]].map(([k, t, d]) => `<a class="item" href="#/${k}"><span>${t}<br><span class="muted">${d}</span></span><span class="muted">›</span></a>`).join("")}</div>`;
 }
-async function route() {
+async function route(quiet) {
   const parts = (location.hash || "#/").replace(/^#\/?/, "").split("/").filter(Boolean);
   const sec = parts[0] || "dashboard";
   document.querySelectorAll(".topnav a").forEach(a => a.classList.toggle("on", a.dataset.nav === sec));
@@ -1098,7 +1166,8 @@ async function route() {
   document.querySelector(".gear").classList.toggle("on", sec === "settings");
   document.getElementById("apptitle").textContent = TITLES[sec] || "Head";
   document.title = `${TITLES[sec] || "Head"} · Head`;
-  view.innerHTML = `<p class="muted">Loading…</p>`;
+  const y = window.scrollY, slow = quiet ? null : setTimeout(() => { view.innerHTML = `<p class="muted">Loading…</p>`; }, 250);
+  if (!quiet) window.headDirty = false;
   try {
     if (sec === "settings") pageSettings();
     else if (sec === "more") pageMore();
@@ -1115,8 +1184,10 @@ async function route() {
     else if (sec === "manual") await pageManualOverview();
     else await pageDashboard();
   } catch (e) { view.innerHTML = problem(e); }
+  clearTimeout(slow);
+  if (quiet) { window.scrollTo(0, y); return; }
   if (dictation && sec !== "notebook") { try { dictation.stop(); } catch (e) { } }
   if (!(sec === "manual" && parts[2])) window.scrollTo(0, 0);
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => route());
 route();

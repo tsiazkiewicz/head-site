@@ -179,3 +179,10 @@ table.prog th { font-weight: 400; color: var(--secondary); font-size: 12px; lett
 .hbars { display: flex; align-items: flex-end; gap: 2px; height: 60px; margin-top: 6px; }
 .hbars i { flex: 1; background: var(--primary); border-radius: 2px 2px 0 0; min-height: 1px; }
 .hxs { display: flex; justify-content: space-between; font-size: 10px; color: var(--text2); }
+/* saving in the background: a small dot in the top bar, and a message when something could not be saved */
+.sync { width: 10px; height: 10px; border-radius: 50%; margin-left: auto; margin-right: 4px; background: transparent; flex: none; }
+.sync.busy { background: var(--secondary); animation: pulse 1s ease-in-out infinite; }
+.sync.retry { background: var(--error); }
+@keyframes pulse { 50% { opacity: .3; } }
+.toast { position: fixed; left: 16px; right: 16px; bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 9; background: var(--text); color: var(--bg); padding: 12px 16px; border-radius: 8px; font-size: 14px; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
+@media (min-width: 761px) { .toast { left: auto; right: 24px; bottom: 24px; max-width: 420px; } }
